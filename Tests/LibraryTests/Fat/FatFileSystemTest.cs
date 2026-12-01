@@ -150,6 +150,18 @@ public class FatFileSystemTest
     }
 
     [Fact]
+    public void Label_SetIsNotSupported()
+    {
+        // FatFileSystem only overrides the getter, so it inherits DiscFileSystem's setter.
+        using var fs = FatFileSystem.FormatFloppy(new MemoryStream(), FloppyDiskType.HighDensity, "FLOPPY_IMG ");
+        Assert.True(fs.CanWrite);
+
+        Assert.Throws<NotSupportedException>(() => fs.VolumeLabel = "NEW_LABEL  ");
+
+        Assert.Equal("FLOPPY_IMG ", fs.VolumeLabel);
+    }
+
+    [Fact]
     public void FileInfo()
     {
         using var fs = FatFileSystem.FormatFloppy(new MemoryStream(), FloppyDiskType.HighDensity, "FLOPPY_IMG ");

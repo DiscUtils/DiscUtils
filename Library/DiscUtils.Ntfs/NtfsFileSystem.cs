@@ -243,8 +243,26 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     public NtfsOptions NtfsOptions => (NtfsOptions)Options;
 
     /// <summary>
-    /// Gets the volume label.
+    /// The maximum length of an NTFS volume label, in characters.
     /// </summary>
+    private const int MaxVolumeLabelLength = 32;
+
+    /// <summary>
+    /// Gets or sets the volume label.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The label is stored in the <c>$VOLUME_NAME</c> attribute of the <c>$Volume</c> file.
+    /// Getting it returns <c>null</c> if the volume has no such attribute.
+    /// </para>
+    /// <para>
+    /// Setting it writes the attribute, creating it if it is missing. The label can be up to
+    /// 32 characters long. <c>null</c> or an empty string clears the label: the attribute is
+    /// kept with a length of zero, as when formatting with an empty label.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="ArgumentException">The new label is longer than 32 characters.</exception>
+    /// <exception cref="IOException">The file system is read-only.</exception>
     public override string VolumeLabel
     {
         get
@@ -252,6 +270,35 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             var volumeFile = GetFile(MasterFileTable.VolumeIndex);
             var volNameStream = volumeFile.GetStream(AttributeType.VolumeName, null);
             return volNameStream?.GetContent<VolumeName>().Name;
+        }
+
+        set
+        {
+            value ??= string.Empty;
+
+            if (value.Length > MaxVolumeLabelLength)
+            {
+                throw new ArgumentException(
+                    $"An NTFS volume label can be at most {MaxVolumeLabelLength} characters long, but '{value}' has {value.Length}",
+                    nameof(value));
+            }
+
+            if (_context.ReadOnly)
+            {
+                throw new IOException("Unable to set the volume label: the file system is read-only");
+            }
+
+            using (NtfsTransaction.Begin())
+            {
+                var volumeFile = GetFile(MasterFileTable.VolumeIndex);
+
+                var volNameStream = volumeFile.GetStream(AttributeType.VolumeName, null)
+                    ?? volumeFile.CreateStream(AttributeType.VolumeName, null);
+
+                volNameStream.SetContent(new VolumeName(value));
+
+                volumeFile.UpdateRecordInMft();
+            }
         }
     }
 

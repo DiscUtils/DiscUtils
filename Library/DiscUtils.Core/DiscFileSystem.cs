@@ -92,9 +92,18 @@ public abstract class DiscFileSystem :
     public virtual DiscDirectoryInfo Root => _root ??= new(this, string.Empty);
 
     /// <summary>
-    /// Gets the volume label.
+    /// Gets or sets the volume label.
     /// </summary>
-    public virtual string? VolumeLabel => string.Empty;
+    /// <remarks>
+    /// The default getter returns an empty string. The default setter throws
+    /// <see cref="NotSupportedException"/>; file systems that can change their label override it.
+    /// </remarks>
+    /// <exception cref="NotSupportedException">The file system does not support changing the volume label.</exception>
+    public virtual string? VolumeLabel
+    {
+        get => string.Empty;
+        set => throw new NotSupportedException($"{GetType().Name} does not support changing the volume label");
+    }
 
     /// <summary>
     /// Volume Serial Number

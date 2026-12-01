@@ -44,6 +44,7 @@ public class WimFileSystem : ReadOnlyDiscFileSystem, IWindowsFileSystem
     private SparseStream _metaDataStream;
     private long _rootDirPos;
     private List<RawSecurityDescriptor> _securityDescriptors;
+    private readonly string? _volumeLabel;
 
     internal WimFileSystem(WimFile file, SparseStream metaDataStream, string? volumeLabel)
     {
@@ -54,12 +55,12 @@ public class WimFileSystem : ReadOnlyDiscFileSystem, IWindowsFileSystem
 
         _dirCache = new();
 
-        VolumeLabel = volumeLabel;
+        _volumeLabel = volumeLabel;
     }
 
     public override Stream RawStream => _file.FileStream;
 
-    public override string? VolumeLabel { get; }
+    public override string? VolumeLabel => _volumeLabel;
 
     /// <summary>
     /// Provides a friendly description of the file system type.
