@@ -109,18 +109,15 @@ public class CookedDataRuns
     internal void Append(DataRun rawRun, NonResidentAttributeRecord attributeExtent)
     {
         var last = Last;
-        _runs.Add(new CookedDataRun(rawRun, NextVirtualCluster, last == null ? 0 : last.StartLcn, attributeExtent));
+        var baseLcn = last != null && last.AttributeExtent == attributeExtent ? last.StartLcn : 0;
+        _runs.Add(new CookedDataRun(rawRun, NextVirtualCluster, baseLcn, attributeExtent));
     }
 
     internal void Append(IEnumerable<DataRun> rawRuns, NonResidentAttributeRecord attributeExtent)
     {
-        var vcn = NextVirtualCluster;
-        long lcn = 0;
         foreach (var run in rawRuns)
         {
-            _runs.Add(new CookedDataRun(run, vcn, lcn, attributeExtent));
-            vcn += run.RunLength;
-            lcn += run.RunOffset;
+            Append(run, attributeExtent);
         }
     }
 
@@ -136,8 +133,9 @@ public class CookedDataRuns
             _lastDirty = index;
         }
 
-        var prevLcn = index == 0 ? 0 : _runs[index - 1].StartLcn;
         var run = _runs[index];
+        var prevLcn = index == 0 || _runs[index - 1].AttributeExtent != run.AttributeExtent
+            ? 0 : _runs[index - 1].StartLcn;
 
         if (run.IsSparse)
         {
@@ -148,14 +146,7 @@ public class CookedDataRuns
             run.AttributeExtent);
         run.AttributeExtent.ReplaceRun(run.DataRun, _runs[index].DataRun);
 
-        for (var i = index + 1; i < _runs.Count; ++i)
-        {
-            if (!_runs[i].IsSparse)
-            {
-                _runs[i].DataRun.RunOffset += run.StartLcn - prevLcn;
-                break;
-            }
-        }
+        RebaseFollowingRuns(index + 1, run.AttributeExtent, prevLcn);
     }
 
     internal void MakeNonSparse(int index, IEnumerable<DataRun> rawRuns)
@@ -170,7 +161,6 @@ public class CookedDataRuns
             _lastDirty = index;
         }
 
-        var prevLcn = index == 0 ? 0 : _runs[index - 1].StartLcn;
         var run = _runs[index];
 
         if (!run.IsSparse)
@@ -181,8 +171,7 @@ public class CookedDataRuns
         _runs.RemoveAt(index);
         var insertIdx = run.AttributeExtent.RemoveRun(run.DataRun);
 
-        CookedDataRun lastNewRun = null;
-        var lcn = prevLcn;
+        var lcn = run.StartLcn;
         var vcn = run.StartVcn;
         foreach (var rawRun in rawRuns)
         {
@@ -192,23 +181,27 @@ public class CookedDataRuns
             run.AttributeExtent.InsertRun(insertIdx, rawRun);
 
             vcn += rawRun.RunLength;
-            lcn += rawRun.RunOffset;
-
-            lastNewRun = newRun;
+            lcn = newRun.StartLcn;
             insertIdx++;
 
             index++;
         }
 
-        for (var i = index; i < _runs.Count; ++i)
+        RebaseFollowingRuns(index, run.AttributeExtent, lcn);
+    }
+
+    // Sparse runs carry the preceding stored LCN within their owning extent.
+    private void RebaseFollowingRuns(int index, NonResidentAttributeRecord extent, long lcn)
+    {
+        for (var i = index; i < _runs.Count && _runs[i].AttributeExtent == extent; ++i)
         {
             if (_runs[i].IsSparse)
             {
-                _runs[i].StartLcn = lastNewRun.StartLcn;
+                _runs[i].StartLcn = lcn;
             }
             else
             {
-                _runs[i].DataRun.RunOffset = _runs[i].StartLcn - lastNewRun.StartLcn;
+                _runs[i].DataRun.RunOffset = _runs[i].StartLcn - lcn;
                 break;
             }
         }
@@ -243,18 +236,7 @@ public class CookedDataRuns
         _runs.Insert(runIdx + 1, newRun);
         run.AttributeExtent.InsertRun(run.DataRun, newRun.DataRun);
 
-        for (var i = runIdx + 2; i < _runs.Count; ++i)
-        {
-            if (_runs[i].IsSparse)
-            {
-                _runs[i].StartLcn += offset;
-            }
-            else
-            {
-                _runs[i].DataRun.RunOffset -= offset;
-                break;
-            }
-        }
+        RebaseFollowingRuns(runIdx + 2, run.AttributeExtent, newRun.StartLcn);
     }
 
     /// <summary>
@@ -275,31 +257,27 @@ public class CookedDataRuns
         var i = _firstDirty > 1 ? _firstDirty - 1 : 0;
         while (i < _runs.Count - 1 && i <= _lastDirty + 1)
         {
+            // Mapping-pair offsets restart at zero in each attribute extent.
+            if (_runs[i].AttributeExtent != _runs[i + 1].AttributeExtent)
+            {
+                ++i;
+                continue;
+            }
+
             if (_runs[i].IsSparse && _runs[i + 1].IsSparse)
             {
                 _runs[i].Length += _runs[i + 1].Length;
                 _runs[i + 1].AttributeExtent.RemoveRun(_runs[i + 1].DataRun);
                 _runs.RemoveAt(i + 1);
             }
-            else if (!_runs[i].IsSparse && !_runs[i].IsSparse &&
+            else if (!_runs[i].IsSparse && !_runs[i + 1].IsSparse &&
                      _runs[i].StartLcn + _runs[i].Length == _runs[i + 1].StartLcn)
             {
                 _runs[i].Length += _runs[i + 1].Length;
                 _runs[i + 1].AttributeExtent.RemoveRun(_runs[i + 1].DataRun);
                 _runs.RemoveAt(i + 1);
 
-                for (var j = i + 1; j < _runs.Count; ++j)
-                {
-                    if (_runs[j].IsSparse)
-                    {
-                        _runs[j].StartLcn = _runs[i].StartLcn;
-                    }
-                    else
-                    {
-                        _runs[j].DataRun.RunOffset = _runs[j].StartLcn - _runs[i].StartLcn;
-                        break;
-                    }
-                }
+                RebaseFollowingRuns(i + 1, _runs[i].AttributeExtent, _runs[i].StartLcn);
             }
             else
             {

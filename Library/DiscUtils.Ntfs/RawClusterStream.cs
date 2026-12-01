@@ -137,38 +137,63 @@ internal sealed class RawClusterStream : ClusterStream
 
     public override void ExpandToClusters(long numVirtualClusters, NonResidentAttributeRecord extent, bool allocate)
     {
-        var totalVirtualClusters = _cookedRuns.NextVirtualCluster;
-        if (totalVirtualClusters < numVirtualClusters)
+        var startVcn = _cookedRuns.NextVirtualCluster;
+        if (numVirtualClusters <= startVcn)
         {
-            var realExtent = extent ?? _cookedRuns.Last.AttributeExtent;
-            var newRun = new DataRun(0, numVirtualClusters - totalVirtualClusters, true);
-            realExtent.DataRuns.Add(newRun);
-            _cookedRuns.Append(newRun, extent);
-            realExtent.LastVcn = numVirtualClusters - 1;
+            return;
         }
 
+        extent ??= _cookedRuns.Last.AttributeExtent;
+        var index = AppendSparseRun(numVirtualClusters - startVcn, extent);
         if (allocate)
         {
-            AllocateClusters(totalVirtualClusters, (int)(numVirtualClusters - totalVirtualClusters));
+            try
+            {
+                AllocateClusters(startVcn, checked((int)(numVirtualClusters - startVcn)));
+            }
+            catch
+            {
+                _cookedRuns.TruncateAt(index);
+                throw;
+            }
         }
+
+        extent.LastVcn = numVirtualClusters - 1;
     }
 
     public override async ValueTask ExpandToClustersAsync(long numVirtualClusters, NonResidentAttributeRecord extent, bool allocate, CancellationToken cancellationToken)
     {
-        var totalVirtualClusters = _cookedRuns.NextVirtualCluster;
-        if (totalVirtualClusters < numVirtualClusters)
+        var startVcn = _cookedRuns.NextVirtualCluster;
+        if (numVirtualClusters <= startVcn)
         {
-            var realExtent = extent ?? _cookedRuns.Last.AttributeExtent;
-            var newRun = new DataRun(0, numVirtualClusters - totalVirtualClusters, true);
-            realExtent.DataRuns.Add(newRun);
-            _cookedRuns.Append(newRun, extent);
-            realExtent.LastVcn = numVirtualClusters - 1;
+            return;
         }
 
+        extent ??= _cookedRuns.Last.AttributeExtent;
+        var index = AppendSparseRun(numVirtualClusters - startVcn, extent);
         if (allocate)
         {
-            await AllocateClustersAsync(totalVirtualClusters, (int)(numVirtualClusters - totalVirtualClusters), cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await AllocateClustersAsync(startVcn, checked((int)(numVirtualClusters - startVcn)), cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                _cookedRuns.TruncateAt(index);
+                throw;
+            }
         }
+
+        extent.LastVcn = numVirtualClusters - 1;
+    }
+
+    private int AppendSparseRun(long count, NonResidentAttributeRecord extent)
+    {
+        var index = _cookedRuns.Count;
+        var run = new DataRun(0, count, true);
+        extent.DataRuns.Add(run);
+        _cookedRuns.Append(run, extent);
+        return index;
     }
 
     public override void TruncateToClusters(long numVirtualClusters)
@@ -234,16 +259,7 @@ internal sealed class RawClusterStream : ClusterStream
                 var alloced = _context.ClusterBitmap.AllocateClusters(numClusters, nextCluster, _isMft,
                                                           AllocatedClusterCount);
 
-                var runs = new List<DataRun>();
-
-                var lcn = runIdx == 0 ? 0 : _cookedRuns[runIdx - 1].StartLcn;
-                foreach (var allocation in alloced)
-                {
-                    runs.Add(new DataRun(allocation.Offset - lcn, allocation.Count, false));
-                    lcn = allocation.Offset;
-                }
-
-                _cookedRuns.MakeNonSparse(runIdx, runs);
+                StoreAllocatedRuns(runIdx, alloced);
 
                 totalAllocated += (int)numClusters;
                 focus += numClusters;
@@ -255,6 +271,18 @@ internal sealed class RawClusterStream : ClusterStream
         }
 
         return totalAllocated;
+    }
+
+    private void StoreAllocatedRuns(int runIdx, List<Range<long, long>> allocations)
+    {
+        var runs = new List<DataRun>(allocations.Count);
+        var lcn = _cookedRuns[runIdx].StartLcn;
+        foreach (var allocation in allocations)
+        {
+            runs.Add(new DataRun(allocation.Offset - lcn, allocation.Count, false));
+            lcn = allocation.Offset;
+        }
+        _cookedRuns.MakeNonSparse(runIdx, runs);
     }
 
     public async ValueTask<int> AllocateClustersAsync(long startVcn, int count, CancellationToken cancellationToken)
@@ -302,16 +330,7 @@ internal sealed class RawClusterStream : ClusterStream
                 var alloced = await _context.ClusterBitmap.AllocateClustersAsync(numClusters, nextCluster, _isMft,
                                                           AllocatedClusterCount, cancellationToken).ConfigureAwait(false);
 
-                var runs = new List<DataRun>();
-
-                var lcn = runIdx == 0 ? 0 : _cookedRuns[runIdx - 1].StartLcn;
-                foreach (var allocation in alloced)
-                {
-                    runs.Add(new DataRun(allocation.Offset - lcn, allocation.Count, false));
-                    lcn = allocation.Offset;
-                }
-
-                _cookedRuns.MakeNonSparse(runIdx, runs);
+                StoreAllocatedRuns(runIdx, alloced);
 
                 totalAllocated += (int)numClusters;
                 focus += numClusters;
@@ -339,7 +358,7 @@ internal sealed class RawClusterStream : ClusterStream
 
             if (run.IsSparse)
             {
-                focus += run.Length;
+                focus = run.StartVcn + run.Length;
             }
             else
             {
@@ -382,7 +401,7 @@ internal sealed class RawClusterStream : ClusterStream
 
             if (run.IsSparse)
             {
-                focus += run.Length;
+                focus = run.StartVcn + run.Length;
             }
             else
             {

@@ -622,24 +622,36 @@ internal class NonResidentAttributeBuffer : NonResidentDataBuffer
         // Release the clusters
         _activeStream.TruncateToClusters(endVcn);
 
-        // First, remove any extents that are now redundant.
-        var extentCache =
-            new Dictionary<AttributeReference, AttributeRecord>(_attribute.Extents);
-        foreach (var extent in extentCache)
+        // Compression and sparse streams can retain a rounded final unit. The VCN range
+        // belongs to each extent, while the length fields on the first describe the stream.
+        var primary = PrimaryAttributeRecord;
+        var retainedVcns = _cookedRuns.NextVirtualCluster;
+        var lastExtent = _cookedRuns.Last?.AttributeExtent ?? primary;
+        lastExtent.LastVcn = retainedVcns - 1;
+
+        if (_attribute.Extents.Count > 1)
         {
-            if (extent.Value.StartVcn >= endVcn)
+            var removed = false;
+            foreach (var extent in new Dictionary<AttributeReference, AttributeRecord>(_attribute.Extents))
             {
-                var record = (NonResidentAttributeRecord)extent.Value;
-                _file.RemoveAttributeExtent(extent.Key);
-                _attribute.RemoveExtentCacheSafe(extent.Key);
+                if (extent.Value != primary && extent.Value.StartVcn >= retainedVcns)
+                {
+                    _file.RemoveAttributeExtent(extent.Key);
+                    _attribute.RemoveExtentCacheSafe(extent.Key);
+                    removed = true;
+                }
+            }
+
+            if (removed)
+            {
+                _file.UpdateAttributeList();
             }
         }
 
-        PrimaryAttributeRecord.LastVcn = Math.Max(0, endVcn - 1);
-        PrimaryAttributeRecord.AllocatedLength = endVcn * _bytesPerCluster;
-        PrimaryAttributeRecord.DataLength = value;
-        PrimaryAttributeRecord.InitializedDataLength = Math.Min(PrimaryAttributeRecord.InitializedDataLength, value);
-
-        _file.MarkMftRecordDirty();
+        primary.AllocatedLength = retainedVcns * _bytesPerCluster;
+        if ((_attribute.Flags & (AttributeFlags.Compressed | AttributeFlags.Sparse)) != 0)
+        {
+            primary.CompressedDataSize = _activeStream.AllocatedClusterCount * _bytesPerCluster;
+        }
     }
 }

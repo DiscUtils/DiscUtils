@@ -153,7 +153,6 @@ internal class NtfsAttribute : IDiagnosticTraceable
 
             if (_extents != null)
             {
-                long lastVcn = 0;
                 foreach (var extent in _extents)
                 {
                     if (extent.Value is not NonResidentAttributeRecord nonResident)
@@ -162,10 +161,9 @@ internal class NtfsAttribute : IDiagnosticTraceable
                         return extent.Value;
                     }
 
-                    if (nonResident.LastVcn >= lastVcn)
+                    if (last == null || nonResident.StartVcn > last.StartVcn)
                     {
                         last = extent.Value;
-                        lastVcn = nonResident.LastVcn;
                     }
                 }
             }

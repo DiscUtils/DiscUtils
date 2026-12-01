@@ -28,6 +28,16 @@ namespace LibraryTests;
 public class DiscFileSystemFileTest
 {
     [Theory]
+    [MemberData(nameof(FileSystemSource.QuickReadWriteFileSystems), MemberType = typeof(FileSystemSource))]
+    public void AppendAllBytesPreservesExistingContent(NewFileSystemDelegate fsFactory)
+    {
+        using var fs = fsFactory();
+        fs.WriteAllBytes("append.bin", new byte[] { 1, 2 });
+        fs.AppendAllBytes("append.bin", new byte[] { 3, 4 });
+        Assert.Equal(new byte[] { 1, 2, 3, 4 }, fs.ReadAllBytes("append.bin"));
+    }
+
+    [Theory]
     [MemberData(nameof(FileSystemSource.ReadWriteFileSystems), MemberType = typeof(FileSystemSource))]
     public void CreateFile(NewFileSystemDelegate fsFactory)
     {

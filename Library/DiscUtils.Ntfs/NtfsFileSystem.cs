@@ -319,8 +319,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <summary>
     /// Gets the total number of clusters managed by the file system.
     /// </summary>
-    public long TotalClusters => MathUtilities.Ceil(_context.BiosParameterBlock.TotalSectors64,
-                _context.BiosParameterBlock.SectorsPerCluster);
+    public long TotalClusters => _context.ClusterBitmap.TotalClusters;
 
     public long TotalSectors => _context.BiosParameterBlock.TotalSectors64;
 
@@ -360,28 +359,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
             var destParentDir = GetDirectory(destParentDirEntry.Value.Reference);
 
-            var destDirEntry = destParentDir.GetEntryByName(Utilities.GetFileFromPath(destinationFile));
-            if (destDirEntry != null && !destDirEntry.Value.IsDirectory)
-            {
-                if (overwrite)
-                {
-                    if (destDirEntry.Value.Reference.MftIndex == sourceEntry.Value.Reference.MftIndex)
-                    {
-                        throw new IOException("Destination file already exists and is the source file");
-                    }
-
-                    var oldFile = GetFile(destDirEntry.Value.Reference);
-                    destParentDir.RemoveEntry(destDirEntry.Value);
-                    if (oldFile.HardLinkCount == 0)
-                    {
-                        oldFile.Delete();
-                    }
-                }
-                else
-                {
-                    throw new IOException("Destination file already exists");
-                }
-            }
+            var name = Utilities.GetFileFromPath(destinationFile);
+            var replaced = PrepareFileDestination(destParentDir, name, sourceEntry.Value.Reference, overwrite);
 
             var newFile = File.CreateNew(_context, destParentDir.StandardInformation.FileAttributes);
             foreach (var origStream in origFile.AllStreams)
@@ -408,7 +387,7 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 }
             }
 
-            AddFileToDirectory(newFile, destParentDir, Utilities.GetFileFromPath(destinationFile), options: default);
+            LinkFileDestination(newFile, destParentDir, name, replaced);
             destParentDirEntry.Value.UpdateFrom(destParentDir);
         }
     }
@@ -428,73 +407,83 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
     /// <param name="path">The path of the directory to delete.</param>
     public override void DeleteDirectory(string path)
     {
-        using (NtfsTransaction.Begin())
-        {
-            if (string.IsNullOrEmpty(path))
-            {
-                throw new IOException("Unable to delete root directory");
-            }
-
-            var parent = Utilities.GetDirectoryFromPath(path);
-
-            var parentDirEntry = GetDirectoryEntry(parent);
-            if (parentDirEntry == null || !parentDirEntry.Value.IsDirectory)
-            {
-                throw new DirectoryNotFoundException($"No such directory: {path}");
-            }
-
-            var parentDir = GetDirectory(parentDirEntry.Value.Reference);
-
-            var dirEntry = parentDir.GetEntryByName(Utilities.GetFileFromPath(path));
-            if (dirEntry == null || !dirEntry.Value.IsDirectory)
-            {
-                throw new DirectoryNotFoundException($"No such directory: {path}");
-            }
-
-            var dir = GetDirectory(dirEntry.Value.Reference);
-
-            if (!dir.IsEmpty)
-            {
-                throw new IOException("Unable to delete non-empty directory");
-            }
-
-            if ((dirEntry.Value.Details.FileAttributes & FileAttributes.ReparsePoint) != 0)
-            {
-                RemoveReparsePoint(dir);
-            }
-
-            RemoveFileFromDirectory(parentDir, dir, Utilities.GetFileFromPath(path));
-
-            if (dir.HardLinkCount == 0)
-            {
-                dir.Delete();
-            }
-        }
+        DeleteDirectoryCore(path, false);
     }
 
     /// <summary>
     /// Deletes a directory, optionally with all descendants.
     /// </summary>
     /// <param name="path">The path of the directory to delete.</param>
-    /// <param name="recursive">Determines if the all descendants should be deleted.</param>
+    /// <param name="recursive">Determines if all descendants should be deleted.</param>
     public override void DeleteDirectory(string path, bool recursive)
     {
         if (recursive)
+            DeleteDirectoryCore(path, true);
+        else
+            DeleteDirectory(path);
+    }
+
+    private void DeleteDirectoryCore(string path, bool recursive)
+    {
+        using (NtfsTransaction.Begin())
         {
-            foreach (var dir in DoSearch(path, null, subFolders: true, dirs: true, files: false,
-                static entry => entry.Key.FileNameNamespace != FileNameNamespace.Dos).ToArray())
+            var entry = GetDirectoryEntry(path ?? string.Empty);
+            if (entry == null || !entry.Value.IsDirectory)
             {
-                DeleteDirectory(dir, true);
+                throw new DirectoryNotFoundException($"No such directory: {path}");
             }
 
-            foreach (var file in DoSearch(path, null, subFolders: true, dirs: false, files: true,
-                static entry => entry.Key.FileNameNamespace != FileNameNamespace.Dos).ToArray())
+            if (entry.Value.Reference.MftIndex == MasterFileTable.RootDirIndex)
             {
-                DeleteFile(file);
+                throw new IOException("Unable to delete root directory");
             }
+
+            var directory = GetDirectory(entry.Value.Reference) ?? throw new IOException("Invalid directory entry");
+            if (!recursive && !directory.IsEmpty)
+            {
+                throw new IOException("Unable to delete non-empty directory");
+            }
+
+            var parent = entry.Value.ParentDirectory;
+            var names = GetFileNameEntries(parent, directory, entry.Value);
+            if (recursive)
+            {
+                // A later ambiguous pair must not leave the tree partially unlinked.
+                var children = new List<(Directory Parent, File File, DirectoryEntry[] Names)>();
+                var visited = new HashSet<FileRecordReference> { directory.MftReference };
+                CollectEntriesForDeletion(directory, visited, children);
+                foreach (var child in children)
+                {
+                    UnlinkFile(child.Parent, child.File, child.Names);
+                }
+            }
+            UnlinkFile(parent, directory, names);
         }
+    }
 
-        DeleteDirectory(path);
+    private void CollectEntriesForDeletion(Directory parent, HashSet<FileRecordReference> visited,
+                                           List<(Directory Parent, File File, DirectoryEntry[] Names)> children)
+    {
+        var pairedNames = new HashSet<FileNameRecord>();
+        foreach (var entry in parent.GetAllEntries(null))
+        {
+            if (pairedNames.Remove(entry.Details))
+                continue;
+
+            var file = GetFile(entry.Reference) ?? throw new IOException("Invalid directory entry");
+            var names = GetFileNameEntries(parent, file, entry);
+            if (names.Length == 2)
+                pairedNames.Add(names[1].Details);
+
+            if (file is Directory directory)
+            {
+                if (directory.IndexInMft == MasterFileTable.RootDirIndex)
+                    throw new IOException("Unable to delete root directory");
+                if (visited.Add(entry.Reference))
+                    CollectEntriesForDeletion(directory, visited, children);
+            }
+            children.Add((parent, file, names));
+        }
     }
 
     /// <summary>
@@ -529,17 +518,8 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
             if (string.IsNullOrEmpty(attributeName) && attributeType == AttributeType.Data)
             {
-                if ((dirEntry.Value.Details.FileAttributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    RemoveReparsePoint(file);
-                }
-
-                RemoveFileFromDirectory(parentDir, file, Utilities.GetFileFromPath(path));
-
-                if (file.HardLinkCount == 0)
-                {
-                    file.Delete();
-                }
+                var names = GetFileNameEntries(parentDir, file, dirEntry.Value);
+                UnlinkFile(parentDir, file, names);
             }
             else
             {
@@ -778,15 +758,18 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
                 var destParentDir = GetDirectory(destParentDirEntry.Value.Reference);
 
-                var destDirEntry =
-                    destParentDir.GetEntryByName(Utilities.GetFileFromPath(destinationDirectoryName));
+                var name = Utilities.GetFileFromPath(destinationDirectoryName);
+                Directory.ValidateFileName(name);
+                var destDirEntry = destParentDir.GetEntryByName(name);
                 if (destDirEntry != null)
                 {
                     throw new IOException("Destination directory already exists");
                 }
 
-                RemoveFileFromDirectory(sourceParentDir, file, sourceEntry.Value.Details.FileName);
-                AddFileToDirectory(file, destParentDir, Utilities.GetFileFromPath(destinationDirectoryName), options: default);
+                CheckMoveAncestry(sourceEntry.Value.Reference, destParentDir.MftReference);
+                var names = GetFileNameEntries(sourceParentDir, file, sourceEntry.Value);
+                RemoveFileNameEntries(sourceParentDir, names);
+                AddFileToDirectory(file, destParentDir, name, options: default);
             }
         }
     }
@@ -825,31 +808,12 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
 
             var destParentDir = GetDirectory(destParentDirEntry.Value.Reference);
 
-            var destDirEntry = destParentDir.GetEntryByName(Utilities.GetFileFromPath(destinationName));
-            if (destDirEntry != null && !destDirEntry.Value.IsDirectory)
-            {
-                if (overwrite)
-                {
-                    if (destDirEntry.Value.Reference.MftIndex == sourceEntry.Value.Reference.MftIndex)
-                    {
-                        throw new IOException("Destination file already exists and is the source file");
-                    }
+            var sourceNames = GetFileNameEntries(sourceParentDir, file, sourceEntry.Value);
+            var name = Utilities.GetFileFromPath(destinationName);
+            var replaced = PrepareFileDestination(destParentDir, name, sourceEntry.Value.Reference, overwrite);
 
-                    var oldFile = GetFile(destDirEntry.Value.Reference);
-                    destParentDir.RemoveEntry(destDirEntry.Value);
-                    if (oldFile.HardLinkCount == 0)
-                    {
-                        oldFile.Delete();
-                    }
-                }
-                else
-                {
-                    throw new IOException("Destination file already exists");
-                }
-            }
-
-            RemoveFileFromDirectory(sourceParentDir, file, sourceEntry.Value.Details.FileName);
-            AddFileToDirectory(file, destParentDir, Utilities.GetFileFromPath(destinationName), options: default);
+            RemoveFileNameEntries(sourceParentDir, sourceNames);
+            LinkFileDestination(file, destParentDir, name, replaced);
         }
     }
 
@@ -2068,19 +2032,16 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             var dirEntryPath = ParsePath(path, out var attributeName, out var attributeType);
 
             var entry = GetDirectoryEntry(dirEntryPath);
+            bool baseFileExists = entry.HasValue;
 
             if (entry == null)
             {
-                if (mode == FileMode.Open)
+                if (mode is FileMode.Open or FileMode.Truncate)
                 {
                     throw new FileNotFoundException("No such file", path);
                 }
 
                 entry = CreateNewFile(dirEntryPath, options);
-            }
-            else if (mode == FileMode.CreateNew)
-            {
-                throw new IOException("File already exists");
             }
 
             if (string.IsNullOrWhiteSpace(attributeName) &&
@@ -2094,17 +2055,18 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
                 ?? throw new FileNotFoundException("File not found", path);
 
             var ntfsStream = file.GetStream(attributeType, attributeName);
-
             if (ntfsStream == null)
             {
-                if (mode is FileMode.Create or FileMode.OpenOrCreate)
-                {
-                    ntfsStream = file.CreateStream(attributeType, attributeName);
-                }
-                else
+                if (mode is FileMode.Open or FileMode.Truncate)
                 {
                     throw new FileNotFoundException("No such attribute on file", path);
                 }
+
+                file.CreateStream(attributeType, attributeName);
+            }
+            else if (baseFileExists && mode == FileMode.CreateNew)
+            {
+                throw new IOException("File or stream already exists");
             }
 
             var stream = NtfsFileStream.Open(file, entry.Value, attributeType, attributeName, access)
@@ -2113,6 +2075,10 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
             if (mode is FileMode.Create or FileMode.Truncate)
             {
                 stream.SetLength(0);
+            }
+            else if (mode == FileMode.Append)
+            {
+                stream.Position = stream.Length;
             }
 
             return stream;
@@ -2272,38 +2238,124 @@ public class NtfsFileSystem : DiscFileSystem, IClusterBasedFileSystem,
         base.Dispose(disposing);
     }
 
-    private static void RemoveFileFromDirectory(Directory dir, File file, string name)
+    private void CheckMoveAncestry(FileRecordReference source, FileRecordReference destinationParent)
     {
-        var aliases = GetAliases(dir, file, name).ToArray();
-
-        foreach (var alias in aliases)
+        var pending = new Stack<FileRecordReference>();
+        var visited = new HashSet<FileRecordReference>();
+        pending.Push(destinationParent);
+        while (pending.Count != 0)
         {
-            var de = dir.GetEntryByName(alias).Value;
-            dir.RemoveEntry(de);
+            var current = pending.Pop();
+            if (current == source)
+            {
+                throw new IOException("Cannot move a directory into its own hierarchy");
+            }
+
+            if (current.MftIndex == MasterFileTable.RootDirIndex || !visited.Add(current))
+            {
+                continue;
+            }
+
+            var directory = GetDirectory(current) ?? throw new IOException("Cannot resolve destination ancestry");
+            foreach (var name in directory.GetStreams(AttributeType.FileName, null))
+            {
+                pending.Push(name.GetContent<FileNameRecord>().ParentDirectory);
+            }
         }
     }
 
-    private static IEnumerable<string> GetAliases(Directory dir, File file, string name)
+    private DirectoryEntry[] PrepareFileDestination(Directory parent, string name, FileRecordReference source, bool overwrite)
     {
-        var dirEntry = dir.GetEntryByName(name);
-        if (dirEntry.Value.Details.FileNameNamespace is FileNameNamespace.Dos
-            or FileNameNamespace.Win32)
+        Directory.ValidateFileName(name);
+        if (parent.GetEntryByName(name) is not { } entry)
         {
-            foreach (var fnStream in file.GetStreams(AttributeType.FileName, null))
-            {
-                var fnr = fnStream.GetContent<FileNameRecord>();
-                if ((fnr.FileNameNamespace == FileNameNamespace.Win32 ||
-                     fnr.FileNameNamespace == FileNameNamespace.Dos)
-                    && fnr.ParentDirectory.Value == dir.MftReference.Value)
-                {
-                    yield return fnr.FileName;
-                }
-            }
+            return [];
         }
-        else
+
+        if (entry.IsDirectory)
         {
-            yield return name;
+            throw new IOException("Destination is a directory");
         }
+
+        if (!overwrite)
+        {
+            throw new IOException("Destination file already exists");
+        }
+
+        if (entry.Reference == source)
+        {
+            throw new IOException("Destination file already exists and is the source file");
+        }
+
+        var oldFile = GetFile(entry.Reference);
+        var names = GetFileNameEntries(parent, oldFile, entry);
+        UnlinkFile(parent, oldFile, names);
+        return names;
+    }
+
+    private void LinkFileDestination(File file, Directory parent, string name, DirectoryEntry[] replaced)
+    {
+        if (replaced.Length == 0)
+        {
+            AddFileToDirectory(file, parent, name, options: default);
+            return;
+        }
+
+        foreach (var entry in replaced)
+        {
+            parent.AddEntry(file, entry.Details.FileName, entry.Details.FileNameNamespace);
+        }
+    }
+
+    private void UnlinkFile(Directory parent, File file, DirectoryEntry[] names)
+    {
+        RemoveFileNameEntries(parent, names);
+        if (file.HardLinkCount == 0)
+        {
+            RemoveReparsePoint(file);
+            file.Delete();
+        }
+    }
+
+    private static void RemoveFileNameEntries(Directory parent, DirectoryEntry[] names)
+    {
+        foreach (var entry in names)
+        {
+            parent.RemoveEntry(entry);
+        }
+    }
+
+    private static DirectoryEntry[] GetFileNameEntries(Directory dir, File file, DirectoryEntry entry)
+    {
+        var ns = entry.Details.FileNameNamespace;
+        if (ns is not (FileNameNamespace.Dos or FileNameNamespace.Win32))
+        {
+            return [entry];
+        }
+
+        var names = file.GetStreams(AttributeType.FileName, null)
+            .Select(stream => stream.GetContent<FileNameRecord>())
+            .Where(record => record.ParentDirectory == dir.MftReference &&
+                record.FileNameNamespace is FileNameNamespace.Win32 or FileNameNamespace.Dos)
+            .ToArray();
+        var partner = names.Where(record => record.FileNameNamespace != ns).ToArray();
+        if (partner.Length == 0)
+        {
+            return [entry];
+        }
+
+        // FILE_NAME has no explicit identifier pairing a DOS name with a Win32 name.
+        if (names.Length != 2 || partner.Length != 1)
+        {
+            throw new IOException("Cannot identify a unique long and short filename pair");
+        }
+
+        var other = dir.GetEntryByName(partner[0].FileName);
+        if (other == null || other.Value.Reference != entry.Reference || !other.Value.Details.Equals(partner[0]))
+        {
+            throw new IOException("Filename alias does not match the associated filename record");
+        }
+        return [entry, other.Value];
     }
 
     private static void SplitPath(string path, out string plainPath, out string attributeName)

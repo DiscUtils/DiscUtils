@@ -26,11 +26,11 @@ namespace DiscUtils.Ntfs;
 
 internal readonly struct DirectoryEntry
 {
-    private readonly Directory _directory;
+    internal Directory ParentDirectory { get; }
 
     public DirectoryEntry(Directory directory, FileRecordReference fileReference, FileNameRecord fileDetails)
     {
-        _directory = directory;
+        ParentDirectory = directory;
         Reference = fileReference;
         Details = fileDetails;
     }
@@ -58,6 +58,6 @@ internal readonly struct DirectoryEntry
     internal void UpdateFrom(File file)
     {
         file.FreshenFileName(Details, true);
-        _directory.UpdateEntry(this);
+        ParentDirectory.UpdateEntry(this);
     }
 }

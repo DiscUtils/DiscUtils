@@ -1091,7 +1091,7 @@ internal class File
         UpdateAttributeList();
     }
 
-    private void UpdateAttributeList()
+    internal void UpdateAttributeList()
     {
         if (_records.Count > 1)
         {

@@ -47,7 +47,7 @@ public class DataRun
         get
         {
             var runLengthSize = VarLongSize(RunLength);
-            var runOffsetSize = VarLongSize(RunOffset);
+            var runOffsetSize = IsSparse ? 0 : VarLongSize(RunOffset);
             return 1 + runLengthSize + runOffsetSize;
         }
     }

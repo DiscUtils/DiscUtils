@@ -137,7 +137,7 @@ internal class Directory : File
         return new DirectoryEntry(this, entry.Value, entry.Key);
     }
 
-    internal DirectoryEntry AddEntry(File file, string name, FileNameNamespace nameNamespace)
+    internal static void ValidateFileName(string name)
     {
         if (name.Length > 255)
         {
@@ -148,7 +148,11 @@ internal class Directory : File
         {
             throw new IOException($@"Invalid file name, contains '\0' or '/': {name}");
         }
+    }
 
+    internal DirectoryEntry AddEntry(File file, string name, FileNameNamespace nameNamespace)
+    {
+        ValidateFileName(name);
         var newNameRecord = file.GetFileNameRecord(null, true);
         newNameRecord.FileNameNamespace = nameNamespace;
         newNameRecord.FileName = name;

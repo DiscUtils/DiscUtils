@@ -74,12 +74,14 @@ internal sealed class CompressedClusterStream : ClusterStream
 
     public override void TruncateToClusters(long numVirtualClusters)
     {
-        var alignedNum = MathUtilities.RoundUp(numVirtualClusters, _attr.CompressionUnitSize);
-        _rawStream.TruncateToClusters(alignedNum);
-        if (alignedNum != numVirtualClusters)
+        if (_cacheBufferVcn >= CompressionStart(numVirtualClusters))
         {
-            _rawStream.ReleaseClusters(numVirtualClusters, (int)(alignedNum - numVirtualClusters));
+            _cacheBufferVcn = -1;
         }
+
+        // A sparse suffix distinguishes a compressed unit from a raw one. Keep the final
+        // unit intact. InitializedDataLength bounds reads and gap initialization on regrowth.
+        _rawStream.TruncateToClusters(MathUtilities.RoundUp(numVirtualClusters, _attr.CompressionUnitSize));
     }
 
     public override void ReadClusters(long startVcn, int count, byte[] buffer, int offset)
@@ -185,6 +187,7 @@ internal sealed class CompressedClusterStream : ClusterStream
 
                 totalAllocated += CompressAndWriteClusters(_cacheBufferVcn, _attr.CompressionUnitSize, _cacheBuffer);
 
+                _cacheBufferVcn = cuStart;
                 totalWritten += toCopy;
             }
         }
@@ -227,6 +230,7 @@ internal sealed class CompressedClusterStream : ClusterStream
 
                 totalAllocated += CompressAndWriteClusters(_cacheBufferVcn, _attr.CompressionUnitSize, _cacheBuffer);
 
+                _cacheBufferVcn = cuStart;
                 totalWritten += toCopy;
             }
         }
@@ -269,6 +273,7 @@ internal sealed class CompressedClusterStream : ClusterStream
 
                 totalAllocated += await CompressAndWriteClustersAsync(_cacheBufferVcn, _attr.CompressionUnitSize, _cacheBuffer, cancellationToken).ConfigureAwait(false);
 
+                _cacheBufferVcn = cuStart;
                 totalWritten += toCopy;
             }
         }
@@ -286,7 +291,8 @@ internal sealed class CompressedClusterStream : ClusterStream
             if (CompressionStart(focusVcn) == focusVcn && count - totalCleared >= _attr.CompressionUnitSize)
             {
                 // Aligned - so it's a sparse compression unit...
-                totalReleased += _rawStream.ReleaseClusters(startVcn, _attr.CompressionUnitSize);
+                InvalidateCache(focusVcn);
+                totalReleased += _rawStream.ReleaseClusters(focusVcn, _attr.CompressionUnitSize);
                 totalCleared += _attr.CompressionUnitSize;
             }
             else
@@ -313,7 +319,8 @@ internal sealed class CompressedClusterStream : ClusterStream
             if (CompressionStart(focusVcn) == focusVcn && count - totalCleared >= _attr.CompressionUnitSize)
             {
                 // Aligned - so it's a sparse compression unit...
-                totalReleased += await _rawStream.ReleaseClustersAsync(startVcn, _attr.CompressionUnitSize, cancellationToken).ConfigureAwait(false);
+                InvalidateCache(focusVcn);
+                totalReleased += await _rawStream.ReleaseClustersAsync(focusVcn, _attr.CompressionUnitSize, cancellationToken).ConfigureAwait(false);
                 totalCleared += _attr.CompressionUnitSize;
             }
             else
@@ -387,12 +394,13 @@ internal sealed class CompressedClusterStream : ClusterStream
 
     private int CompressAndWriteClusters(long focusVcn, int count, ReadOnlySpan<byte> buffer)
     {
+        InvalidateCache(focusVcn);
         var compressor = _context.Options.Compressor;
         compressor.BlockSize = _bytesPerCluster;
 
         var totalAllocated = 0;
 
-        var result = compressor.TryCompress(buffer[(_attr.CompressionUnitSize * _bytesPerCluster)..], _ioBuffer,
+        var result = compressor.TryCompress(buffer[.._cacheBuffer.Length], _ioBuffer,
             out var compressedLength);
         if (result == CompressionResult.AllZeros)
         {
@@ -418,12 +426,13 @@ internal sealed class CompressedClusterStream : ClusterStream
 
     private async ValueTask<int> CompressAndWriteClustersAsync(long focusVcn, int count, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
+        InvalidateCache(focusVcn);
         var compressor = _context.Options.Compressor;
         compressor.BlockSize = _bytesPerCluster;
 
         var totalAllocated = 0;
 
-        var result = compressor.TryCompress(buffer.Span[(_attr.CompressionUnitSize * _bytesPerCluster)..], _ioBuffer,
+        var result = compressor.TryCompress(buffer.Span[.._cacheBuffer.Length], _ioBuffer,
             out var compressedLength);
         if (result == CompressionResult.AllZeros)
         {
@@ -447,9 +456,29 @@ internal sealed class CompressedClusterStream : ClusterStream
         return totalAllocated;
     }
 
+    private void InvalidateCache(long cuStart)
+    {
+        if (_cacheBufferVcn == cuStart)
+        {
+            _cacheBufferVcn = -1;
+        }
+    }
+
     private long CompressionStart(long vcn)
     {
         return MathUtilities.RoundDown(vcn, _attr.CompressionUnitSize);
+    }
+
+    private void DecompressUnit(long cuStart)
+    {
+        // The decoder fills the cache from the start of the unit, including on an interior read.
+        var expected = Math.Min(_attr.PrimaryRecord.InitializedDataLength - cuStart * _bytesPerCluster, _cacheBuffer.Length);
+        if (!_context.Options.Compressor.TryDecompress(_ioBuffer, _cacheBuffer, out var length) || length < expected)
+        {
+            throw new IOException("Decompression returned too little data");
+        }
+
+        Array.Clear(_cacheBuffer, length, _cacheBuffer.Length - length);
     }
 
     private void LoadCache(long vcn)
@@ -457,6 +486,7 @@ internal sealed class CompressedClusterStream : ClusterStream
         var cuStart = CompressionStart(vcn);
         if (_cacheBufferVcn != cuStart)
         {
+            _cacheBufferVcn = -1;
             if (_rawStream.AreAllClustersStored(cuStart, _attr.CompressionUnitSize))
             {
                 // Uncompressed data - read straight into cache buffer
@@ -467,14 +497,7 @@ internal sealed class CompressedClusterStream : ClusterStream
                 // Compressed data - read via IO buffer
                 _rawStream.ReadClusters(cuStart, _attr.CompressionUnitSize, _ioBuffer, 0);
 
-                var expected =
-                    (int)
-                    Math.Min(_attr.Length - vcn * _bytesPerCluster, _attr.CompressionUnitSize * _bytesPerCluster);
-
-                if (!_context.Options.Compressor.TryDecompress(_ioBuffer, _cacheBuffer, out var decomp) || decomp < expected)
-                {
-                    throw new IOException("Decompression returned too little data");
-                }
+                DecompressUnit(cuStart);
             }
             else
             {
@@ -491,6 +514,7 @@ internal sealed class CompressedClusterStream : ClusterStream
         var cuStart = CompressionStart(vcn);
         if (_cacheBufferVcn != cuStart)
         {
+            _cacheBufferVcn = -1;
             if (_rawStream.AreAllClustersStored(cuStart, _attr.CompressionUnitSize))
             {
                 // Uncompressed data - read straight into cache buffer
@@ -501,14 +525,7 @@ internal sealed class CompressedClusterStream : ClusterStream
                 // Compressed data - read via IO buffer
                 await _rawStream.ReadClustersAsync(cuStart, _attr.CompressionUnitSize, _ioBuffer, cancellationToken).ConfigureAwait(false);
 
-                var expected =
-                    (int)
-                    Math.Min(_attr.Length - vcn * _bytesPerCluster, _attr.CompressionUnitSize * _bytesPerCluster);
-
-                if (_context.Options.Compressor.TryDecompress(_ioBuffer, _cacheBuffer, out var decomp) || decomp < expected)
-                {
-                    throw new IOException("Decompression returned too little data");
-                }
+                DecompressUnit(cuStart);
             }
             else
             {

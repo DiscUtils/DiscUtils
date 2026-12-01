@@ -48,6 +48,11 @@ internal class ClusterBitmap : IDisposable
                 file.Context.BiosParameterBlock.SectorsPerCluster));
     }
 
+    // Only whole clusters before the backup boot sector belong to this volume.
+    internal long TotalClusters => Math.Min(
+        _file.Context.BiosParameterBlock.TotalSectors64 / _file.Context.BiosParameterBlock.SectorsPerCluster,
+        _file.Context.RawStream.Length / _file.Context.BiosParameterBlock.BytesPerCluster);
+
     internal Bitmap Bitmap { get; private set; }
 
     public long GetUsedClustersCount()
@@ -57,13 +62,25 @@ internal class ClusterBitmap : IDisposable
             long usedClusters = 0;
             long processed = 0;
 
-            var bufferSize = (int)Math.Min(4 * Sizes.OneMiB, Bitmap.Size);
+            var clusters = TotalClusters;
+            var bytes = Math.Min(Bitmap.Size, MathUtilities.Ceil(clusters, 8));
+            var bufferSize = (int)Math.Min(4 * Sizes.OneMiB, bytes);
             var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
             try
             {
-                while (processed < Bitmap.Size)
+                while (processed < bytes)
                 {
-                    var count = Bitmap.GetBytes(processed, buffer, 0, bufferSize);
+                    var count = Bitmap.GetBytes(processed, buffer, 0, (int)Math.Min(bufferSize, bytes - processed));
+                    if (count == 0)
+                    {
+                        throw new EndOfStreamException("Unexpected end of cluster bitmap");
+                    }
+
+                    if (processed + count == clusters / 8 + 1 && clusters % 8 != 0)
+                    {
+                        buffer[count - 1] &= (byte)((1 << (int)(clusters % 8)) - 1);
+                    }
+
                     usedClusters += BitCounter.Count(buffer, 0, count);
                     processed += count;
                 }
@@ -101,9 +118,38 @@ internal class ClusterBitmap : IDisposable
     {
         var result = new List<Range<long, long>>();
 
+        long numFound;
+        try
+        {
+            numFound = FindAllocation(count, proposedStart, isMft, currentAllocation, result);
+            if (numFound < count)
+            {
+                throw new IOException("Out of disk space");
+            }
+        }
+        catch
+        {
+            FreeClusters(result);
+            throw;
+        }
+
+        // If we found more than two clusters, or we have a fragmented result,
+        // then switch out of trying to allocate contiguous ranges.  Similarly,
+        // switch back if we found a reasonable quantity in a single span.
+        if ((numFound > 4 && result.Count == 1) || result.Count > 1)
+        {
+            _fragmentedDiskMode = numFound / result.Count < 4;
+        }
+
+        return result;
+    }
+
+    private long FindAllocation(long count, long proposedStart, bool isMft, long currentAllocation,
+        List<Range<long, long>> result)
+    {
         long numFound = 0;
 
-        var totalClusters = _file.Context.RawStream.Length / _file.Context.BiosParameterBlock.BytesPerCluster;
+        var totalClusters = TotalClusters;
 
         if (isMft)
         {
@@ -161,10 +207,35 @@ internal class ClusterBitmap : IDisposable
             }
         }
 
-        if (numFound < count)
+        return numFound;
+    }
+
+    /// <summary>
+    /// Allocates clusters from the disk.
+    /// </summary>
+    /// <param name="count">The number of clusters to allocate.</param>
+    /// <param name="proposedStart">The proposed start cluster (or -1).</param>
+    /// <param name="isMft"><c>true</c> if this attribute is the $MFT\$DATA attribute.</param>
+    /// <param name="currentAllocation">The clusters already allocated before this request.</param>
+    /// <param name="cancellationToken"></param>
+    /// <returns>The list of cluster allocations.</returns>
+    public async ValueTask<List<Range<long, long>>> AllocateClustersAsync(long count, long proposedStart, bool isMft, long currentAllocation, CancellationToken cancellationToken)
+    {
+        var result = new List<Range<long, long>>();
+
+        long numFound;
+        try
         {
-            FreeClusters(result);
-            throw new IOException("Out of disk space");
+            numFound = await FindAllocationAsync(count, proposedStart, isMft, currentAllocation, result, cancellationToken).ConfigureAwait(false);
+            if (numFound < count)
+            {
+                throw new IOException("Out of disk space");
+            }
+        }
+        catch
+        {
+            await FreeClustersAsync(result, CancellationToken.None).ConfigureAwait(false);
+            throw;
         }
 
         // If we found more than two clusters, or we have a fragmented result,
@@ -175,27 +246,15 @@ internal class ClusterBitmap : IDisposable
             _fragmentedDiskMode = numFound / result.Count < 4;
         }
 
-        _usedClusters += count;
-
         return result;
     }
 
-    /// <summary>
-    /// Allocates clusters from the disk.
-    /// </summary>
-    /// <param name="count">The number of clusters to allocate.</param>
-    /// <param name="proposedStart">The proposed start cluster (or -1).</param>
-    /// <param name="isMft"><c>true</c> if this attribute is the $MFT\$DATA attribute.</param>
-    /// <param name="total">The total number of clusters in the file, including this allocation.</param>
-    /// <param name="cancellationToken"></param>
-    /// <returns>The list of cluster allocations.</returns>
-    public async ValueTask<List<Range<long, long>>> AllocateClustersAsync(long count, long proposedStart, bool isMft, long total, CancellationToken cancellationToken)
+    private async ValueTask<long> FindAllocationAsync(long count, long proposedStart, bool isMft, long currentAllocation,
+        List<Range<long, long>> result, CancellationToken cancellationToken)
     {
-        var result = new List<Range<long, long>>();
-
         long numFound = 0;
 
-        var totalClusters = _file.Context.RawStream.Length / _file.Context.BiosParameterBlock.BytesPerCluster;
+        var totalClusters = TotalClusters;
 
         if (isMft)
         {
@@ -228,7 +287,7 @@ internal class ClusterBitmap : IDisposable
             if (numFound < count && !_fragmentedDiskMode)
             {
                 numFound += await FindClustersAsync(count - numFound, result, totalClusters / 8, totalClusters, isMft, true,
-                    total / 4, cancellationToken).ConfigureAwait(false);
+                    currentAllocation / 4, cancellationToken).ConfigureAwait(false);
             }
 
             if (numFound < count)
@@ -238,44 +297,34 @@ internal class ClusterBitmap : IDisposable
 
             if (numFound < count)
             {
-                numFound = await FindClustersAsync(count - numFound, result, totalClusters / 16, totalClusters / 8, isMft, false, 0, cancellationToken).ConfigureAwait(false);
+                numFound += await FindClustersAsync(count - numFound, result, totalClusters / 16, totalClusters / 8, isMft, false, 0, cancellationToken).ConfigureAwait(false);
             }
 
             if (numFound < count)
             {
-                numFound = await FindClustersAsync(count - numFound, result, totalClusters / 32, totalClusters / 16, isMft, false,
+                numFound += await FindClustersAsync(count - numFound, result, totalClusters / 32, totalClusters / 16, isMft, false,
                     0, cancellationToken).ConfigureAwait(false);
             }
 
             if (numFound < count)
             {
-                numFound = await FindClustersAsync(count - numFound, result, 0, totalClusters / 32, isMft, false, 0, cancellationToken).ConfigureAwait(false);
+                numFound += await FindClustersAsync(count - numFound, result, 0, totalClusters / 32, isMft, false, 0, cancellationToken).ConfigureAwait(false);
             }
         }
 
-        if (numFound < count)
-        {
-            await FreeClustersAsync(result, cancellationToken).ConfigureAwait(false);
-            throw new IOException("Out of disk space");
-        }
-
-        // If we found more than two clusters, or we have a fragmented result,
-        // then switch out of trying to allocate contiguous ranges.  Similarly,
-        // switch back if we found a reasonable quantity in a single span.
-        if ((numFound > 4 && result.Count == 1) || result.Count > 1)
-        {
-            _fragmentedDiskMode = numFound / result.Count < 4;
-        }
-
-        _usedClusters += total;
-
-        return result;
+        return numFound;
     }
 
     internal void MarkAllocated(long first, long count)
     {
         Bitmap.MarkPresentRange(first, count);
 
+        _usedClusters += count;
+    }
+
+    private async ValueTask MarkAllocatedAsync(long first, long count, CancellationToken cancellationToken)
+    {
+        await Bitmap.MarkPresentRangeAsync(first, count, cancellationToken).ConfigureAwait(false);
         _usedClusters += count;
     }
 
@@ -327,14 +376,14 @@ internal class ClusterBitmap : IDisposable
         {
             _usedClusters = null;
 
-            MarkAllocated(numClusters, actualClusters - numClusters);
+            Bitmap.MarkPresentRange(numClusters, actualClusters - numClusters);
         }
     }
 
     private long ExtendRun(long count, List<Range<long, long>> result, long start, long end)
     {
         var focusCluster = start;
-        while (!Bitmap.IsPresent(focusCluster) && focusCluster < end && focusCluster - start < count)
+        while (focusCluster < end && focusCluster - start < count && !Bitmap.IsPresent(focusCluster))
         {
             ++focusCluster;
         }
@@ -343,7 +392,7 @@ internal class ClusterBitmap : IDisposable
 
         if (numFound > 0)
         {
-            Bitmap.MarkPresentRange(start, numFound);
+            MarkAllocated(start, numFound);
 
             result.Add(new Range<long, long>(start, numFound));
         }
@@ -354,7 +403,7 @@ internal class ClusterBitmap : IDisposable
     private async ValueTask<long> ExtendRunAsync(long count, List<Range<long, long>> result, long start, long end, CancellationToken cancellationToken)
     {
         var focusCluster = start;
-        while (!Bitmap.IsPresent(focusCluster) && focusCluster < end && focusCluster - start < count)
+        while (focusCluster < end && focusCluster - start < count && !Bitmap.IsPresent(focusCluster))
         {
             ++focusCluster;
         }
@@ -363,9 +412,7 @@ internal class ClusterBitmap : IDisposable
 
         if (numFound > 0)
         {
-            await Bitmap.MarkPresentRangeAsync(start, numFound, cancellationToken).ConfigureAwait(false);
-
-            _usedClusters += numFound;
+            await MarkAllocatedAsync(start, numFound, cancellationToken).ConfigureAwait(false);
 
             result.Add(new Range<long, long>(start, numFound));
         }
@@ -413,7 +460,7 @@ internal class ClusterBitmap : IDisposable
                 var runStart = focusCluster;
                 ++focusCluster;
 
-                while (!Bitmap.IsPresent(focusCluster) && focusCluster - runStart < count - numFound)
+                while (focusCluster < end && focusCluster - runStart < count - numFound && !Bitmap.IsPresent(focusCluster))
                 {
                     ++focusCluster;
                     ++numInspected;
@@ -421,7 +468,7 @@ internal class ClusterBitmap : IDisposable
 
                 if (!contiguous || focusCluster - runStart == count - numFound)
                 {
-                    Bitmap.MarkPresentRange(runStart, focusCluster - runStart);
+                    MarkAllocated(runStart, focusCluster - runStart);
 
                     result.Add(new Range<long, long>(runStart, focusCluster - runStart));
                     numFound += focusCluster - runStart;
@@ -489,7 +536,7 @@ internal class ClusterBitmap : IDisposable
                 var runStart = focusCluster;
                 ++focusCluster;
 
-                while (!Bitmap.IsPresent(focusCluster) && focusCluster - runStart < count - numFound)
+                while (focusCluster < end && focusCluster - runStart < count - numFound && !Bitmap.IsPresent(focusCluster))
                 {
                     ++focusCluster;
                     ++numInspected;
@@ -497,7 +544,7 @@ internal class ClusterBitmap : IDisposable
 
                 if (!contiguous || focusCluster - runStart == count - numFound)
                 {
-                    await Bitmap.MarkPresentRangeAsync(runStart, focusCluster - runStart, cancellationToken).ConfigureAwait(false);
+                    await MarkAllocatedAsync(runStart, focusCluster - runStart, cancellationToken).ConfigureAwait(false);
 
                     result.Add(new Range<long, long>(runStart, focusCluster - runStart));
                     numFound += focusCluster - runStart;
