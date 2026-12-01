@@ -60,6 +60,7 @@ public static class WindowsReplayDigest
 
         var lines = new List<string>
         {
+            "listing-version 2",
             $"excluded-records {string.Join(",", excludedRecords)}",
             $"excluded-clusters {string.Join(",", excludedClusters)}",
         };
@@ -93,9 +94,10 @@ public static class WindowsReplayDigest
         var excludedRecords = Numbers(digest.First(l => l.StartsWith("excluded-records ", StringComparison.Ordinal)));
         var excludedClusters = Numbers(digest.First(l => l.StartsWith("excluded-clusters ", StringComparison.Ordinal)));
         var indx = ours.IndexBuffers(excludedRecords).ToDictionary(b => $"{b.Directory}|{b.Index}", b => b.Hash);
-        var listing = new HashSet<string>(ours.Listing().Select(l => "file " + l));
-        var expectedFiles = 0;
         var mismatches = new List<string>();
+        var legacyListing = !digest.Contains("listing-version 2");
+        var listing = new HashSet<string>(ours.Listing(legacyListing ? mismatches : null).Select(l => "file " + l));
+        var expectedFiles = 0;
         foreach (var line in digest)
         {
             var parts = line.Split(' ');
@@ -316,7 +318,7 @@ public static class WindowsReplayDigest
         }
 
         /// <summary>Path, size, attributes, times, content hash and alternate streams of every file and directory.</summary>
-        public List<string> Listing()
+        public List<string> Listing(List<string>? legacyTimestampMismatches = null)
         {
             var lines = new List<string>();
             foreach (var entry in _fs.GetFileSystemEntries(@"\", "*", SearchOption.AllDirectories).ToList().OrderBy(e => e, StringComparer.Ordinal))
@@ -328,7 +330,21 @@ public static class WindowsReplayDigest
 
                 var info = _fs.GetFileSystemInfo(entry);
                 var isDirectory = _fs.DirectoryExists(entry);
-                var line = $"{WindowsPath(entry)}|{(isDirectory ? "dir" : _fs.GetFileLength(entry).ToString())}|{(int)info.Attributes:x}|{info.CreationTimeUtc.Ticks}|{info.LastWriteTimeUtc.Ticks}";
+                var creation = info.CreationTimeUtc;
+                if (legacyTimestampMismatches != null && !isDirectory)
+                {
+                    // The original digests serialized the cached modification time in both columns for files.
+                    // Check the corrected API against the timestamps in the directory index as well.
+                    if (creation != _fs.GetCreationTimeUtc(entry) || info.LastAccessTimeUtc != _fs.GetLastAccessTimeUtc(entry) ||
+                        info.LastWriteTimeUtc != _fs.GetLastWriteTimeUtc(entry))
+                    {
+                        legacyTimestampMismatches.Add($"file {WindowsPath(entry)}: timestamps differ from its directory entry");
+                    }
+
+                    creation = info.LastWriteTimeUtc;
+                }
+
+                var line = $"{WindowsPath(entry)}|{(isDirectory ? "dir" : _fs.GetFileLength(entry).ToString())}|{(int)info.Attributes:x}|{creation.Ticks}|{info.LastWriteTimeUtc.Ticks}";
                 if (!isDirectory)
                 {
                     line += "|" + ContentHash(entry);

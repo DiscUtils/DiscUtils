@@ -27,27 +27,35 @@ namespace DiscUtils.Streams;
 internal static class Numbers<T>
     where T : struct, IComparable<T>, IEquatable<T>
 {
-    public delegate bool ComparisonFn(T a, T b);
-
-    public delegate T ConvertIntFn(int a);
-
-    public delegate T ConvertLongFn(long a);
-
-    public delegate T DualParamFn(T a, T b);
-
-    public delegate T NoParamFn();
-
     public static readonly T Zero = default;
-    public static readonly T One = GetOne();
-    public static readonly DualParamFn Add = GetAdd();
-    public static readonly DualParamFn Subtract = GetSubtract();
-    public static readonly DualParamFn Multiply = GetMultiply();
-    public static readonly DualParamFn Divide = GetDivide();
-    public static readonly DualParamFn RoundUp = GetRoundUp();
-    public static readonly DualParamFn RoundDown = GetRoundDown();
-    public static readonly DualParamFn Ceil = GetCeil();
-    public static readonly ConvertLongFn ConvertLong = GetConvertLong();
-    public static readonly ConvertIntFn ConvertInt = GetConvertInt();
+    public static readonly T One = ConvertInt(1);
+    public static readonly Func<T, T, T> Add = Select(static (a, b) => a + b, static (a, b) => a + b);
+    public static readonly Func<T, T, T> Subtract = Select(static (a, b) => a - b, static (a, b) => a - b);
+    public static readonly Func<T, T, T> Multiply = Select(static (a, b) => a * b, static (a, b) => a * b);
+    public static readonly Func<T, T, T> Divide = Select(static (a, b) => a / b, static (a, b) => a / b);
+    public static readonly Func<T, T, T> RoundUp = Select(static (a, b) => (a + b - 1) / b * b, static (a, b) => (a + b - 1) / b * b);
+    public static readonly Func<T, T, T> RoundDown = Select(static (a, b) => a / b * b, static (a, b) => a / b * b);
+    public static readonly Func<T, T, T> Ceil = Select(static (a, b) => (a + b - 1) / b, static (a, b) => (a + b - 1) / b);
+
+    private static Func<T, T, T> Select(Func<int, int, int> int32, Func<long, long, long> int64)
+    {
+        if (typeof(T) == typeof(int))
+            return (Func<T, T, T>)(object)int32;
+        if (typeof(T) == typeof(long))
+            return (Func<T, T, T>)(object)int64;
+        throw new NotSupportedException();
+    }
+
+    public static T ConvertLong(long value)
+    {
+        if (typeof(T) == typeof(int))
+            return (T)(object)unchecked((int)value);
+        if (typeof(T) == typeof(long))
+            return (T)(object)value;
+        throw new NotSupportedException();
+    }
+
+    public static T ConvertInt(int value) => ConvertLong(value);
 
     public static bool GreaterThan(T a, T b)
     {
@@ -79,169 +87,4 @@ internal static class Numbers<T>
         return a.CompareTo(b) != 0;
     }
 
-    private static T GetOne()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return ((NoParamFn)(object)new LongNoParamFn(static () => { return 1; }))();
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return ((NoParamFn)(object)new IntNoParamFn(static () => { return 1; }))();
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private static ConvertLongFn GetConvertLong()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return (ConvertLongFn)(object)new LongConvertLongFn(static x => { return x; });
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return (ConvertLongFn)(object)new IntConvertLongFn(static x => { return (int)x; });
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private static ConvertIntFn GetConvertInt()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return (ConvertIntFn)(object)new LongConvertIntFn(static x => { return x; });
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return (ConvertIntFn)(object)new IntConvertIntFn(static x => { return x; });
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private static DualParamFn GetAdd()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return (DualParamFn)(object)new LongDualParamFn(static (a, b) => { return a + b; });
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return (DualParamFn)(object)new IntDualParamFn(static (a, b) => { return a + b; });
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private static DualParamFn GetSubtract()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return (DualParamFn)(object)new LongDualParamFn(static (a, b) => { return a - b; });
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return (DualParamFn)(object)new IntDualParamFn(static (a, b) => { return a - b; });
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private static DualParamFn GetMultiply()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return (DualParamFn)(object)new LongDualParamFn(static (a, b) => { return a * b; });
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return (DualParamFn)(object)new IntDualParamFn(static (a, b) => { return a * b; });
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private static DualParamFn GetDivide()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return (DualParamFn)(object)new LongDualParamFn(static (a, b) => { return a / b; });
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return (DualParamFn)(object)new IntDualParamFn(static (a, b) => { return a / b; });
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private static DualParamFn GetRoundUp()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return (DualParamFn)(object)new LongDualParamFn(static (a, b) => { return (a + b - 1) / b * b; });
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return (DualParamFn)(object)new IntDualParamFn(static (a, b) => { return (a + b - 1) / b * b; });
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private static DualParamFn GetRoundDown()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return (DualParamFn)(object)new LongDualParamFn(static (a, b) => { return a / b * b; });
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return (DualParamFn)(object)new IntDualParamFn(static (a, b) => { return a / b * b; });
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private static DualParamFn GetCeil()
-    {
-        if (typeof(T) == typeof(long))
-        {
-            return (DualParamFn)(object)new LongDualParamFn(static (a, b) => { return (a + b - 1) / b; });
-        }
-
-        if (typeof(T) == typeof(int))
-        {
-            return (DualParamFn)(object)new IntDualParamFn(static (a, b) => { return (a + b - 1) / b; });
-        }
-
-        throw new NotSupportedException();
-    }
-
-    private delegate long LongNoParamFn();
-
-    private delegate long LongDualParamFn(long a, long b);
-
-    private delegate long LongConvertLongFn(long x);
-
-    private delegate long LongConvertIntFn(int x);
-
-    private delegate int IntNoParamFn();
-
-    private delegate int IntDualParamFn(int a, int b);
-
-    private delegate int IntConvertLongFn(long x);
-
-    private delegate int IntConvertIntFn(int x);
 }

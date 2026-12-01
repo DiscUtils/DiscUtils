@@ -152,4 +152,25 @@ public class NtfsJournalWindowsSampleTest
 
         Assert.True(clusterSize > 0);
     }
+
+    [Fact]
+    public void NewDigestsDistinguishFileCreationAndModificationTimes()
+    {
+        using var volume = LoadVolume("s4kn");
+        var digest = WindowsReplayDigest.Create(volume, volume, ulong.MaxValue);
+        Assert.Empty(WindowsReplayDigest.Check(volume, digest));
+
+        var row = digest.First(line =>
+        {
+            if (!line.StartsWith("file ", StringComparison.Ordinal))
+                return false;
+            var fields = line.Split('|');
+            return fields[1] != "dir" && fields[3] != fields[4];
+        });
+        var changed = row.Split('|');
+        changed[3] = changed[4];
+        var wrongCreationTime = string.Join("|", changed);
+        digest[digest.IndexOf(row)] = wrongCreationTime;
+        Assert.Equal(wrongCreationTime, Assert.Single(WindowsReplayDigest.Check(volume, digest)));
+    }
 }

@@ -230,4 +230,34 @@ public class CompressionUnitTest
         using var reopened = new NtfsFileSystem(image);
         Assert.Equal(expected, reopened.ReadAllBytes("file"));
     }
+
+    [Fact]
+    public void CompressedExtentsDescribeLogicalUnitsAndClipAtEof()
+    {
+        using var image = new SparseMemoryStream();
+        int unit;
+        void Verify(NtfsFileSystem fs, int unitSize)
+        {
+            using var stream = fs.OpenFile("file", FileMode.Open, FileAccess.Read);
+            Assert.Equal(new[] { new StreamExtent(unitSize, unitSize), new StreamExtent(3L * unitSize, 17) }, stream.Extents);
+            Assert.Equal(new[] { new StreamExtent(2L * unitSize - 5, 5), new StreamExtent(3L * unitSize, 9) },
+                stream.GetExtentsInRange(2L * unitSize - 5, unitSize + 14));
+            Assert.Equal(2, fs.GetAllocatedClustersCount("file"));
+        }
+        using (var fs = NtfsTestVolume.Format(image))
+        {
+            unit = (int)fs.ClusterSize * 16;
+            CreateCompressed(fs, 3 * unit + 17);
+            using (var stream = fs.OpenFile("file", FileMode.Open))
+            {
+                stream.Position = unit;
+                stream.WriteByte(91);
+                stream.Position = 3 * unit;
+                stream.WriteByte(73);
+            }
+            Verify(fs, unit);
+        }
+        using var cold = new NtfsFileSystem(image);
+        Verify(cold, unit);
+    }
 }

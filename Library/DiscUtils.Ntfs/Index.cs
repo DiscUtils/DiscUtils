@@ -116,7 +116,7 @@ internal class Index : IDisposable
             AttributeType = (uint)attrType,
             CollationRule = collationRule,
             IndexAllocationSize = (uint)bpb.IndexBufferSize,
-            RawClustersPerIndexRecord = bpb.RawIndexBufferSize
+            RawClustersPerIndexRecord = IndexRoot.GetUnitsPerBlock(bpb.BytesPerCluster, bpb.IndexBufferSize)
         };
 
         _comparer = _root.GetCollator(upCase);
@@ -313,23 +313,7 @@ internal class Index : IDisposable
 
     internal long IndexBlockVcnToPosition(long vcn)
     {
-        if (vcn % _root.RawClustersPerIndexRecord != 0)
-        {
-            throw new NotSupportedException($"Unexpected vcn (not a multiple of clusters-per-index-record): vcn={vcn} rcpir={_root.RawClustersPerIndexRecord}");
-        }
-
-        if (_bpb.BytesPerCluster <= _root.IndexAllocationSize)
-        {
-            return vcn * _bpb.BytesPerCluster;
-        }
-
-        if (_root.RawClustersPerIndexRecord != 8)
-        {
-            throw new NotSupportedException(
-                $"Unexpected RawClustersPerIndexRecord (multiple index blocks per cluster): {_root.RawClustersPerIndexRecord}");
-        }
-
-        return vcn / _root.RawClustersPerIndexRecord * _root.IndexAllocationSize;
+        return checked(_root.GetBlockIndex(vcn) * IndexBufferSize);
     }
 
     internal bool ShrinkRoot()
@@ -374,9 +358,7 @@ internal class Index : IDisposable
 
         var idx = _indexBitmap.AllocateFirstAvailable(0);
 
-        parentEntry.ChildrenVirtualCluster = idx *
-                                             MathUtilities.Ceil(_bpb.IndexBufferSize,
-                                                 _bpb.SectorsPerCluster * _bpb.BytesPerSector);
+        parentEntry.ChildrenVirtualCluster = checked(idx * _root.RawClustersPerIndexRecord);
         parentEntry.Flags |= IndexEntryFlags.Node;
 
         var block = IndexBlock.Initialize(this, false, parentEntry, _bpb);
@@ -386,7 +368,7 @@ internal class Index : IDisposable
 
     internal void FreeBlock(long vcn)
     {
-        var idx = vcn / MathUtilities.Ceil(_bpb.IndexBufferSize, _bpb.SectorsPerCluster * _bpb.BytesPerSector);
+        var idx = _root.GetBlockIndex(vcn);
         _indexBitmap.MarkAbsent(idx);
         _blockCache.Remove(vcn);
     }

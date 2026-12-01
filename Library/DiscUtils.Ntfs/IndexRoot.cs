@@ -41,6 +41,24 @@ internal struct IndexRoot : IByteArraySerializable, IDiagnosticTraceable
 
     public int Size => 16;
 
+    internal static byte GetUnitsPerBlock(int clusterSize, int blockSize)
+    {
+        // A positive BPB size code counts clusters. A negative code -n gives a block size of 2^n bytes.
+        // The index root stores the number of VCN units in the decoded block size. For 4 KiB blocks
+        // in 64 KiB clusters, Windows s64k and mkntfs (including 4Kn) used eight 512-byte units.
+        int unitSize = clusterSize <= blockSize ? clusterSize : Sizes.Sector;
+        return checked((byte)(blockSize / unitSize));
+    }
+
+    // A child entry and its INDX header carry the same VCN. Dividing by the units per block gives
+    // the bitmap bit number. Multiplying that number by IndexAllocationSize gives the stream offset.
+    internal long GetBlockIndex(long vcn)
+    {
+        if (RawClustersPerIndexRecord == 0 || vcn < 0 || vcn % RawClustersPerIndexRecord != 0)
+            throw new InvalidDataException($"Invalid index block VCN {vcn} for {RawClustersPerIndexRecord} units per block");
+        return vcn / RawClustersPerIndexRecord;
+    }
+
     public int ReadFrom(ReadOnlySpan<byte> buffer)
     {
         AttributeType = EndianUtilities.ToUInt32LittleEndian(buffer);

@@ -355,10 +355,7 @@ public sealed class NtfsFileSystemChecker : DiscFileSystemChecker
 
             if ((entry.Flags & IndexEntryFlags.Node) != 0)
             {
-                var bitmapIdx = entry.ChildrenVirtualCluster /
-                                 MathUtilities.Ceil(root.IndexAllocationSize,
-                                     _context.BiosParameterBlock.SectorsPerCluster *
-                                     _context.BiosParameterBlock.BytesPerSector);
+                var bitmapIdx = root.GetBlockIndex(entry.ChildrenVirtualCluster);
                 if (!bitmap.IsPresent(bitmapIdx))
                 {
                     ReportError("Index entry {0} is non-leaf, but child vcn {1} is not in bitmap at index {2}",

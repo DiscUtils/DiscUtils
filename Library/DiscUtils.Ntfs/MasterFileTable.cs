@@ -271,30 +271,29 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         return _self;
     }
 
-    // Note: 64 is significant, since bitmap extends by a multiple of 8 bytes (=64 bits) at a time.
+    // The MFT bitmap grows in multiples of eight bytes, or 64 records.
     private const long MinimumMftGrowthRecords = 64;
 
     private const long MaximumMftGrowthBytes = 4 * Sizes.OneMiB;
 
     private long GetMftGrowthRecords()
     {
-        const long minimumGrowthRecords = 64;
-
+        var bitmap = _self.Context.ClusterBitmap;
         var currentRecords = _recordStream.Length / RecordSize;
-        var maximumByBytes = Math.Max(minimumGrowthRecords, 4 * Sizes.OneMiB / RecordSize);
+        var volumeBytes = bitmap.TotalClusters * BytesPerCluster;
+        // Rounding up to a whole bitmap batch can exceed the nominal volume-based limit by up to 63 records.
+        var maximumGrowthBytes = Math.Min(MaximumMftGrowthBytes, volumeBytes / 128);
+        var growthRecords = Math.Min(currentRecords / 8, maximumGrowthBytes / RecordSize);
+        if (growthRecords <= MinimumMftGrowthRecords)
+        {
+            return MinimumMftGrowthRecords;
+        }
 
-        var totalClusters = _recordStream.Length / BytesPerCluster;
-
-        // Never reserve more than about 1/128 of the volume in one MFT extension.
-        var maximumGrowthBytesByVolume = totalClusters * BytesPerCluster / 128;
-
-        var maximumByVolume = Math.Max(minimumGrowthRecords, maximumGrowthBytesByVolume / RecordSize);
-
-        var maximumGrowthRecords = Math.Min(maximumByBytes, maximumByVolume);
-
-        var growthRecords = Math.Max(minimumGrowthRecords, Math.Min(currentRecords / 8, maximumGrowthRecords));
-
-        return MathUtilities.RoundUp(growthRecords, minimumGrowthRecords);
+        // Free space limits enlarged batches. The minimum request is still 64 records, even if fewer fit.
+        var availableBytes = (bitmap.TotalClusters - bitmap.GetUsedClustersCount()) * BytesPerCluster;
+        var availableRecords = MathUtilities.RoundDown(availableBytes / RecordSize, MinimumMftGrowthRecords);
+        return Math.Max(MinimumMftGrowthRecords,
+            Math.Min(MathUtilities.RoundUp(growthRecords, MinimumMftGrowthRecords), availableRecords));
     }
 
     public FileRecord AllocateRecord(FileRecordFlags flags, bool isMft)

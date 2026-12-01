@@ -34,7 +34,7 @@ internal class IndexBlock : FixupRecordBase
     private const int FieldSize = 0x18;
 
     private readonly Index _index;
-    private ulong _indexBlockVcn; // Virtual Cluster Number (maybe in sectors sometimes...?)
+    private ulong _indexBlockVcn;
     private readonly bool _isRoot;
 
     private ulong _logSequenceNumber;
@@ -64,17 +64,17 @@ internal class IndexBlock : FixupRecordBase
     }
 
     private IndexBlock(Index index, bool isRoot, long vcn, BiosParameterBlock bpb)
-        : base("INDX", bpb.BytesPerSector, bpb.IndexBufferSize)
+        : base("INDX", bpb.BytesPerSector, (int)index.IndexBufferSize)
     {
         _index = index;
         _isRoot = isRoot;
 
         _indexBlockVcn = (ulong)vcn;
 
-        _streamPosition = vcn * bpb.BytesPerSector * bpb.SectorsPerCluster;
+        _streamPosition = index.IndexBlockVcnToPosition(vcn);
 
         Node = new IndexNode(WriteToDisk, UpdateSequenceSize, _index, isRoot,
-            (uint)bpb.IndexBufferSize - FieldSize);
+            index.IndexBufferSize - FieldSize);
 
         WriteToDisk();
     }
