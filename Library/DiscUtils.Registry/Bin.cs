@@ -23,6 +23,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using DiscUtils.Streams;
 using DiscUtils.Streams.Compatibility;
 
@@ -64,6 +65,13 @@ internal sealed class Bin
         while (pos < _buffer.Length)
         {
             var size = EndianUtilities.ToInt32LittleEndian(_buffer, pos);
+            if (size == 0)
+            {
+                // Can never be valid (a cell includes its own size field), and would loop here forever. Seen e.g. when a
+                // write of the free remainder's size field failed after a cell was allocated in a new, zeroed bin.
+                throw new RegistryCorruptException($"Registry hive is corrupt: zero-size cell at offset 0x{_header.FileOffset + pos:X}");
+            }
+
             if (size > 0)
             {
                 _freeCells.Add(new Range<int, int>(pos, size));
@@ -71,6 +79,45 @@ internal sealed class Bin
 
             pos += Math.Abs(size);
         }
+    }
+
+    /// <summary>
+    /// Test hook for <see cref="RegistryHive.FindCacheInconsistencies"/>: describes how this bin's buffer differs from
+    /// the stream, or its free-cell list from the free cells in its buffer, or returns <see langword="null"/>.
+    /// </summary>
+    internal string FindInconsistency()
+    {
+        _fileStream.Position = _streamPos;
+        var onDisk = _fileStream.ReadExactly(_header.BinSize);
+        for (var i = 0; i < onDisk.Length; i++)
+        {
+            if (onDisk[i] != _buffer[i])
+            {
+                return $"buffer differs from the stream at bin offset 0x{i:X}";
+            }
+        }
+
+        var freeCells = new List<Range<int, int>>();
+        var pos = 0x20;
+        while (pos < _buffer.Length)
+        {
+            var size = EndianUtilities.ToInt32LittleEndian(_buffer, pos);
+            if (size == 0)
+            {
+                return $"zero-size cell at bin offset 0x{pos:X}";
+            }
+
+            if (size > 0)
+            {
+                freeCells.Add(new Range<int, int>(pos, size));
+            }
+
+            pos += Math.Abs(size);
+        }
+
+        var cached = string.Join(",", _freeCells.Select(static c => $"{c.Offset:X}+{c.Count:X}"));
+        var parsed = string.Join(",", freeCells.Select(static c => $"{c.Offset:X}+{c.Count:X}"));
+        return cached == parsed ? null : $"free-cell list [{cached}] differs from the buffer's free cells [{parsed}]";
     }
 
     public Cell TryGetCell(int index)
@@ -84,17 +131,43 @@ internal sealed class Bin
         return Cell.Parse(_hive, index, _buffer.AsSpan(index + 4 - _header.FileOffset));
     }
 
+    /// <summary>
+    /// Whether a bin-relative offset is where an allocated cell starts: a cell boundary reached by walking the cells from
+    /// the start of the bin, with a negative (allocated) size field.
+    /// <para>
+    /// Writing to, or freeing, anything else would overwrite the size fields of the cells around it, so the buffer would
+    /// no longer match <see cref="_freeCells"/> (and the hive would be corrupted). That can only happen through an
+    /// invalid cell reference - a corrupt hive, or in-memory state left behind by an earlier operation that failed part
+    /// way - so such writes are refused instead. A reference to an allocated cell is always valid, as cells tile the bin.
+    /// </para>
+    /// </summary>
+    private bool IsAllocatedCellStart(int offset)
+    {
+        var pos = 0x20;
+        while (pos < offset)
+        {
+            var size = Math.Abs(EndianUtilities.ToInt32LittleEndian(_buffer, pos));
+            if (size == 0 || size > _buffer.Length - pos)
+            {
+                return false;
+            }
+
+            pos += size;
+        }
+
+        return pos == offset && pos <= _buffer.Length - 4 && EndianUtilities.ToInt32LittleEndian(_buffer, pos) < 0;
+    }
+
     public void FreeCell(int index)
     {
         var freeIndex = index - _header.FileOffset;
 
-        var len = EndianUtilities.ToInt32LittleEndian(_buffer, freeIndex);
-        if (len >= 0)
+        if (!IsAllocatedCellStart(freeIndex))
         {
             throw new ArgumentException("Attempt to free non-allocated cell");
         }
 
-        len = Math.Abs(len);
+        var len = Math.Abs(EndianUtilities.ToInt32LittleEndian(_buffer, freeIndex));
 
         // If there's a free cell before this one, combine
         var i = 0;
@@ -132,6 +205,11 @@ internal sealed class Bin
     public bool UpdateCell(Cell cell)
     {
         var index = cell.Index - _header.FileOffset;
+        if (!IsAllocatedCellStart(index))
+        {
+            throw new RegistryCorruptException($"Cell index 0x{cell.Index:X} does not refer to an allocated cell");
+        }
+
         var allocSize = Math.Abs(EndianUtilities.ToInt32LittleEndian(_buffer, index));
 
         var newSize = cell.Size + 4;
@@ -193,6 +271,11 @@ internal sealed class Bin
     internal bool WriteRawCellData(int cellIndex, ReadOnlySpan<byte> data)
     {
         var index = cellIndex - _header.FileOffset;
+        if (!IsAllocatedCellStart(index))
+        {
+            throw new RegistryCorruptException($"Cell index 0x{cellIndex:X} does not refer to an allocated cell");
+        }
+
         var allocSize = Math.Abs(EndianUtilities.ToInt32LittleEndian(_buffer, index));
 
         var newSize = data.Length + 4;
