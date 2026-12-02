@@ -32,6 +32,8 @@ records 5 and 9 into their mirror slots was the only change. The probe then
 returned 0, `ntfsls` found all 120 expected files, and `ntfscat` read the
 expected bytes `0a 14 1e` from `/crosscheck/f140`.
 
-These are userspace checks on Linux. Which higher-numbered mirror records
-Windows updates during ordinary writes remains open for F19. A baseline
-match can persist from formatting until a record changes.
+The completed F19 correction passed the same workload on all three layouts.
+The ntfs-3g read-write probe returned 0, all 120 expected files were listed,
+and the payload and raw primary/mirror records 5 and 9 matched. The paired
+native Windows observations and the implemented policy are documented in the
+[F19 investigation](ntfs-mft-mirror-maintenance.md).

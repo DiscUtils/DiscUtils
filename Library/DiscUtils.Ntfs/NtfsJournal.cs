@@ -427,11 +427,10 @@ public static class NtfsJournal
     /// </summary>
     private static long AddMftMirror(Stream volume, JournalVolumeLayout layout, Dictionary<long, byte[]> clusters)
     {
-        const int reservedRecords = 16;
         var minimumMirrorBytes = 4 * layout.MftRecordSize;
         var clusterSize = layout.BytesPerCluster;
         // A large cluster can mirror additional reserved records. Leave the remaining cluster bytes as stored.
-        var reservedMirrorBytes = Math.Max(minimumMirrorBytes, Math.Min(clusterSize, reservedRecords * layout.MftRecordSize));
+        var reservedMirrorBytes = MasterFileTable.GetMirrorRecordCount(clusterSize, layout.MftRecordSize) * layout.MftRecordSize;
         var mirrorClusters = (reservedMirrorBytes + (long)clusterSize - 1) / clusterSize;
         var touched = clusters.Keys.Any(lcn => lcn >= layout.MftCluster && lcn - layout.MftCluster < mirrorClusters);
         if (!touched)

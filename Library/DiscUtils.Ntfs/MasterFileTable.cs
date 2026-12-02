@@ -28,6 +28,7 @@ using System.IO;
 using System.Linq;
 using DiscUtils.Internal;
 using DiscUtils.Streams;
+using DiscUtils.Streams.Compatibility;
 
 namespace DiscUtils.Ntfs;
 
@@ -441,6 +442,119 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         return null;
     }
 
+    // Whole FILE records in max(4R, min(C, 16R)); divide first to avoid a byte-count overflow.
+    internal static int GetMirrorRecordCount(long clusterSize, int recordSize) =>
+        (int)Math.Max(4L, Math.Min(16L, clusterSize / recordSize));
+
+    private long? GetMirrorWritePosition(FileRecord record)
+    {
+        var context = _self.Context;
+        var index = record.MasterFileTableIndex;
+        if (index >= GetMirrorRecordCount(BytesPerCluster, RecordSize) || context.GetFileByIndex == null)
+        {
+            // The formatter writes the bootstrap records before installing the file lookup callback.
+            return null;
+        }
+
+        // Qualify the actual destination before serializing or changing the primary.
+        if (_bitmap?.IsPresent(MftMirrorIndex) == false)
+        {
+            throw new IOException("$MFTMirr base FILE is unallocated.");
+        }
+
+        var mirror = index == MftMirrorIndex ? record : GetRecord(MftMirrorIndex, false, true);
+        if (mirror == null ||
+            mirror.MasterFileTableIndex != MftMirrorIndex || mirror.BaseFile.Value != 0 ||
+            (mirror.Flags & (FileRecordFlags.InUse | FileRecordFlags.IsDirectory)) != FileRecordFlags.InUse)
+        {
+            throw new IOException("Missing or invalid $MFTMirr base FILE.");
+        }
+
+        if (mirror.GetAttribute(AttributeType.AttributeList) != null)
+        {
+            throw new IOException("Writing an $MFTMirr with an attribute list is unsupported.");
+        }
+
+        if (mirror.Attributes.Count(a => a.AttributeType == AttributeType.Data && a.Name == null) != 1 ||
+            mirror.GetAttribute(AttributeType.Data) is not NonResidentAttributeRecord data ||
+            data.StartVcn != 0 || data.Flags != AttributeFlags.None)
+        {
+            throw new IOException("Missing or unsupported $MFTMirr unnamed data attribute.");
+        }
+
+        var clusterSize = BytesPerCluster;
+        var start = context.BiosParameterBlock.MftMirrorCluster;
+        var allocation = context.ClusterBitmap ?? throw new IOException("Cannot verify $MFTMirr cluster allocation.");
+        var volumeClusters = allocation.TotalClusters;
+        if (data.InitializedDataLength < 0 || data.DataLength < data.InitializedDataLength ||
+            data.AllocatedLength < data.DataLength || data.AllocatedLength % clusterSize != 0 ||
+            start <= 0 || start >= volumeClusters)
+        {
+            throw new IOException("Invalid $MFTMirr lengths or boot-sector location.");
+        }
+
+        // On supported layouts the mirror occupies contiguous storage starting at the BPB LCN.
+        // Validate the run list itself, including its VCN coverage. Stream length alone can hide a hole.
+        long mapped = 0;
+        var expectedOffset = start;
+        foreach (var run in data.DataRuns)
+        {
+            if (run.RunOffset != expectedOffset)
+            {
+                throw new IOException(mapped == 0 ? "$MFTMirr does not start at its boot-sector location."
+                    : "Writing a noncontiguous $MFTMirr is unsupported.");
+            }
+
+            if (run.IsSparse || run.RunLength <= 0 ||
+                run.RunLength > volumeClusters - start - mapped)
+            {
+                throw new IOException("Invalid $MFTMirr allocation.");
+            }
+
+            mapped += run.RunLength;
+            expectedOffset = run.RunLength; // Next LCN is relative to the beginning of this run.
+        }
+
+        if (mapped != data.AllocatedLength / clusterSize ||
+            (data.LastVcn != mapped - 1 && !(mapped == 0 && data.LastVcn == 0)))
+        {
+            throw new IOException("$MFTMirr mapping disagrees with its declared allocation.");
+        }
+
+        if (DataAttribute?.PrimaryRecord is not NonResidentAttributeRecord primary ||
+            primary.StartVcn != 0 || primary.DataRuns.Count == 0 || primary.DataRuns[0].IsSparse ||
+            primary.DataRuns[0].RunOffset != context.BiosParameterBlock.MftCluster)
+        {
+            throw new IOException("$MFT data does not start at its boot-sector location.");
+        }
+
+        // Include the primary allocation bitmap and any nonresident attribute list as well as $MFT:$DATA.
+        foreach (var range in _self.AllAttributes.SelectMany(attribute => attribute.GetClusters()))
+        {
+            if (range.Offset < 0 || range.Count <= 0 || range.Count > volumeClusters - range.Offset ||
+                (range.Offset < start + mapped && start < range.Offset + range.Count))
+            {
+                throw new IOException("$MFT has invalid storage or overlaps $MFTMirr.");
+            }
+        }
+
+        if (index >= data.InitializedDataLength / RecordSize)
+        {
+            return null;
+        }
+
+        long offset = (long)index * RecordSize;
+        for (long cluster = offset / clusterSize; cluster <= (offset + RecordSize - 1) / clusterSize; cluster++)
+        {
+            if (!allocation.Bitmap.IsPresent(start + cluster))
+            {
+                throw new IOException("$MFTMirr destination cluster is marked free.");
+            }
+        }
+
+        return start * clusterSize + offset;
+    }
+
     public void WriteRecord(FileRecord record)
     {
         if (record.Size > RecordSize)
@@ -455,6 +569,7 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
         // each copy. NTFS implementations compare $MFTMirr to $MFT verbatim at mount
         // time, so ntfs-3g would fail with "$MFTMirr does not match $MFT" and chkdsk
         // would report corruption.
+        var mirrorPosition = GetMirrorWritePosition(record);
         byte[] allocated = null;
         var buffer = RecordSize <= 1024
             ? stackalloc byte[RecordSize]
@@ -468,6 +583,14 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
             _recordStream.Write(buffer);
             _recordStream.Flush();
 
+            if (mirrorPosition.HasValue)
+            {
+                // A fixed physical write cannot initialize, extend or reallocate the mirror.
+                var volume = _self.Context.RawStream;
+                volume.Position = mirrorPosition.Value;
+                volume.Write(buffer);
+            }
+
             // We may have modified our own meta-data by extending the data stream, so
             // make sure our records are up-to-date.
             if (_self.MftRecordIsDirty)
@@ -476,19 +599,6 @@ internal class MasterFileTable : IDiagnosticTraceable, IDisposable
                 dirEntry?.UpdateFrom(_self);
 
                 _self.UpdateRecordInMft();
-            }
-
-            // Need to update Mirror.  OpenRaw is OK because this is short duration, and we don't
-            // extend or otherwise modify any meta-data, just the content of the Data stream.
-            if (record.MasterFileTableIndex < 4 && _self.Context.GetFileByIndex != null)
-            {
-                var mftMirror = _self.Context.GetFileByIndex(MftMirrorIndex);
-                if (mftMirror != null)
-                {
-                    using var s = mftMirror.OpenStream(AttributeType.Data, null, FileAccess.ReadWrite);
-                    s.Position = record.MasterFileTableIndex * RecordSize;
-                    s.Write(buffer);
-                }
             }
         }
         finally
