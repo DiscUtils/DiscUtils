@@ -65,7 +65,7 @@ internal class NtfsFormatter
             ? "LA"
             : new SecurityIdentifier(WellKnownSidType.AccountAdministratorSid, ComputerAccount).ToString();
 
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_context))
         {
             _clusterSize = Math.Max(4096, DiskGeometry.BytesPerSector);
             _mftRecordSize = 1024;

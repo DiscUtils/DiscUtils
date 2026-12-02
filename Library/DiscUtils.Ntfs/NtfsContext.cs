@@ -26,6 +26,8 @@ namespace DiscUtils.Ntfs;
 
 internal sealed class NtfsContext : INtfsContext
 {
+    public object MountId { get; } = new object();
+
     public Stream RawStream { get; set; }
 
     public AttributeDefinitions AttributeDefinitions { get; set; }

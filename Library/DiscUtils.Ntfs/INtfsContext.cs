@@ -4,6 +4,8 @@ namespace DiscUtils.Ntfs;
 
 internal interface INtfsContext
 {
+    object MountId { get; }
+
     AllocateFileFn AllocateFile { get; }
 
     AttributeDefinitions AttributeDefinitions { get; }

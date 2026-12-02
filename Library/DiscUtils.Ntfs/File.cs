@@ -319,11 +319,11 @@ internal class File
     {
         if (MftRecordIsDirty)
         {
-            if (NtfsTransaction.Current != null)
+            if (NtfsTransaction.CurrentFor(_context) is { } transaction)
             {
                 var stream = GetStream(AttributeType.StandardInformation, null).Value;
                 var si = stream.GetContent<StandardInformation>();
-                si.MftChangedTime = NtfsTransaction.Current.Timestamp;
+                si.MftChangedTime = transaction.Timestamp;
                 stream.SetContent(si);
             }
 
@@ -807,9 +807,9 @@ internal class File
         fileName.LastAccessTime = si.LastAccessTime;
         fileName.Flags = si.FileAttributes;
 
-        if (MftRecordIsDirty && NtfsTransaction.Current != null)
+        if (MftRecordIsDirty && NtfsTransaction.CurrentFor(_context) is { } transaction)
         {
-            fileName.MftChangedTime = NtfsTransaction.Current.Timestamp;
+            fileName.MftChangedTime = transaction.Timestamp;
         }
 
         // Directories don't have directory flag set in StandardInformation, so set from MFT record

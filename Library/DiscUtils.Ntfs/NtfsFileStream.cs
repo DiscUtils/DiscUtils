@@ -59,7 +59,7 @@ internal sealed class NtfsFileStream : SparseStream
         }
     }
 
-    private NtfsFileStream(DirectoryEntry entry, File file, SparseStream baseStream)
+    internal NtfsFileStream(DirectoryEntry entry, File file, SparseStream baseStream)
     {
         _entry = entry;
         _file = file;
@@ -131,7 +131,7 @@ internal sealed class NtfsFileStream : SparseStream
         set
         {
             AssertOpen();
-            using (NtfsTransaction.Begin())
+            using (NtfsTransaction.Begin(_file.Context))
             {
                 BaseStream.Position = value;
             }
@@ -148,7 +148,7 @@ internal sealed class NtfsFileStream : SparseStream
 
         if (disposing)
         {
-            using (NtfsTransaction.Begin())
+            using (NtfsTransaction.Begin(_file.Context))
             {
                 base.Dispose(disposing);
                 BaseStream.Dispose();
@@ -163,7 +163,7 @@ internal sealed class NtfsFileStream : SparseStream
     public override void Flush()
     {
         AssertOpen();
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             BaseStream.Flush();
 
@@ -176,7 +176,7 @@ internal sealed class NtfsFileStream : SparseStream
         AssertOpen();
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             return BaseStream.Read(buffer, offset, count);
         }
@@ -186,7 +186,7 @@ internal sealed class NtfsFileStream : SparseStream
     {
         AssertOpen();
 
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             return BaseStream.Read(buffer);
         }
@@ -196,7 +196,7 @@ internal sealed class NtfsFileStream : SparseStream
     {
         AssertOpen();
 
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             return await BaseStream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
         }
@@ -205,7 +205,7 @@ internal sealed class NtfsFileStream : SparseStream
     public override long Seek(long offset, SeekOrigin origin)
     {
         AssertOpen();
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             return BaseStream.Seek(offset, origin);
         }
@@ -214,7 +214,7 @@ internal sealed class NtfsFileStream : SparseStream
     public override void SetLength(long value)
     {
         AssertOpen();
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             if (value != Length)
             {
@@ -229,7 +229,7 @@ internal sealed class NtfsFileStream : SparseStream
         AssertOpen();
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             _isDirty = true;
             BaseStream.Write(buffer, offset, count);
@@ -241,7 +241,7 @@ internal sealed class NtfsFileStream : SparseStream
         AssertOpen();
         StreamUtilities.AssertBufferParameters(buffer, offset, count);
 
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             _isDirty = true;
             await BaseStream.WriteAsync(buffer.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
@@ -252,7 +252,7 @@ internal sealed class NtfsFileStream : SparseStream
     {
         AssertOpen();
 
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             _isDirty = true;
             BaseStream.Write(buffer);
@@ -263,7 +263,7 @@ internal sealed class NtfsFileStream : SparseStream
     {
         AssertOpen();
 
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             _isDirty = true;
             await BaseStream.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
@@ -276,7 +276,7 @@ internal sealed class NtfsFileStream : SparseStream
     public override void Clear(int count)
     {
         AssertOpen();
-        using (NtfsTransaction.Begin())
+        using (NtfsTransaction.Begin(_file.Context))
         {
             _isDirty = true;
             BaseStream.Clear(count);

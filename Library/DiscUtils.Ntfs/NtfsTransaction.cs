@@ -25,43 +25,57 @@ using System.Threading;
 
 namespace DiscUtils.Ntfs;
 
-internal sealed class NtfsTransaction : IDisposable
+// A logical operation shares its MFT change timestamp with nested work on this mount.
+internal sealed class NtfsTransaction
 {
-    [ThreadStatic]
-    private static NtfsTransaction _instance;
+    private static readonly AsyncLocal<NtfsTransaction> Ambient = new();
 
-    private int _owners;
+    private readonly object _mountId;
 
-    private NtfsTransaction()
+    private NtfsTransaction(object mountId)
     {
+        _mountId = mountId;
+        Timestamp = DateTime.UtcNow;
     }
 
-    public static NtfsTransaction Begin()
+    public DateTime Timestamp { get; }
+
+    public static NtfsTransaction CurrentFor(INtfsContext context)
     {
-        _instance ??= new();
+        var current = Ambient.Value;
+        return current?._mountId == context.MountId ? current : null;
+    }
 
-        var count = Interlocked.Increment(ref _instance._owners);
-
-        if (count == 1)
+    public static Scope Begin(INtfsContext context)
+    {
+        var previous = Ambient.Value;
+        if (previous?._mountId == context.MountId)
         {
-            _instance.Timestamp = DateTime.UtcNow;
+            return default;
         }
 
-        return _instance;
+        var current = new NtfsTransaction(context.MountId);
+        Ambient.Value = current;
+        return new Scope(current, previous);
     }
 
-    public static NtfsTransaction Current
-        => _instance is null || _instance._owners == 0
-        ? null
-        : _instance;
-
-    public DateTime Timestamp { get; private set; }
-
-    public void Dispose()
+    // Only the scope that installed a binding restores it. Keep tokens in their
+    // lexical using statement. A nested same-mount (or default) token owns nothing.
+    internal readonly struct Scope(NtfsTransaction installed, NtfsTransaction previous) : IDisposable
     {
-        if (Interlocked.Decrement(ref _owners) < 0)
+        public void Dispose()
         {
-            throw new ThreadStateException("NtfsTransaction object is not in expected state");
+            if (installed == null)
+            {
+                return;
+            }
+
+            if (Ambient.Value != installed)
+            {
+                throw new InvalidOperationException("NTFS operation scopes must be disposed in order.");
+            }
+
+            Ambient.Value = previous;
         }
     }
 }
