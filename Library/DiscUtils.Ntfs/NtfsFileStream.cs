@@ -270,8 +270,22 @@ internal sealed class NtfsFileStream : SparseStream
         }
     }
 
-    public override Task FlushAsync(CancellationToken cancellationToken) =>
-        BaseStream.FlushAsync(cancellationToken);
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        AssertOpen();
+        return cancellationToken.IsCancellationRequested
+            ? Task.FromCanceled(cancellationToken)
+            : FlushCoreAsync(cancellationToken);
+    }
+
+    private async Task FlushCoreAsync(CancellationToken cancellationToken)
+    {
+        using (NtfsTransaction.Begin(_file.Context))
+        {
+            await BaseStream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            UpdateMetadata();
+        }
+    }
 
     public override void Clear(int count)
     {
